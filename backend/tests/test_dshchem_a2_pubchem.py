@@ -32,8 +32,11 @@ ASPIRIN_PROPS = {
     "InChIKey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
 }
 ASPIRIN_XREFS = {
+    # Simplified single-RN shape: the live RN list for CID 2244 has
+    # 7 entries (6 checksum-valid), which takes the ambiguous branch —
+    # see test_pubchem_live_shape_multi_rn_is_ambiguous.
     "InformationList": {
-        "Information": [{"CID": 2244, "RegistryNumber": ["50-78-2"]}]
+        "Information": [{"CID": 2244, "RN": ["50-78-2"]}]
     }
 }
 
@@ -55,6 +58,7 @@ class _FakeClient:
         self._xrefs = xrefs
         self.property_calls = 0
         self.property_urls: list[str] = []
+        self.xrefs_urls: list[str] = []
 
     def __enter__(self):
         return self
@@ -68,6 +72,7 @@ class _FakeClient:
             self.property_urls.append(url)
             return _Resp(200, {"PropertyTable": {"Properties": [self._props]}})
         if "/xrefs/" in url:
+            self.xrefs_urls.append(url)
             return _Resp(200, self._xrefs)
         if "/cids/JSON" in url:
             return _Resp(200, {"IdentifierList": {"CID": [self._props.get("CID", 2244)]}})
@@ -162,7 +167,7 @@ def test_pubchem_unparseable_values_degrade_to_none(monkeypatch):
 def test_pubchem_missing_new_fields_degrade_to_none(monkeypatch):
     # Old-shape row: only the pre-A2 triple present.
     props = {"CID": 123, "IUPACName": "X", "MolecularFormula": "H2O"}
-    xrefs = {"InformationList": {"Information": [{"CID": 123, "RegistryNumber": ["7732-18-5"]}]}}
+    xrefs = {"InformationList": {"Information": [{"CID": 123, "RN": ["7732-18-5"]}]}}
     _stub(monkeypatch, props=props, xrefs=xrefs)
     hit = _lookup_pubchem("X")
     assert hit is not None and hit["found"] is True
@@ -175,7 +180,7 @@ def test_pubchem_missing_new_fields_degrade_to_none(monkeypatch):
 
 def test_pubchem_ambiguous_hit_also_normalised(monkeypatch):
     xrefs = {"InformationList": {"Information": [
-        {"CID": 2244, "RegistryNumber": ["50-78-2", "7440-43-9"]},
+        {"CID": 2244, "RN": ["50-78-2", "7440-43-9"]},
     ]}}
     _stub(monkeypatch, xrefs=xrefs)
     hit = _lookup_pubchem("aspirin")
@@ -214,3 +219,41 @@ def test_molar_mass_downstream_gate_normalises_string(monkeypatch):
     )
     assert updates["molar_mass"] == 180.16
     assert isinstance(updates["molar_mass"], float)
+
+
+def test_pubchem_cas_uses_rn_xref_type(monkeypatch):
+    # Follow-up fix: the old /xrefs/RegistryNumber/JSON type is deprecated
+    # and returns 400 live ("Invalid xrefs type"); the CAS must come from
+    # the RN list, or the PubChem tier's CAS stays empty.
+    client = _stub(monkeypatch)
+    hit = _lookup_pubchem("aspirin")
+    assert hit is not None and hit["found"] is True
+    assert hit["cas"] == "50-78-2"
+    assert len(client.xrefs_urls) == 1
+    assert client.xrefs_urls[0].endswith("/xrefs/RN/JSON")
+    assert "RegistryNumber" not in client.xrefs_urls[0]
+
+
+def test_pubchem_live_shape_multi_rn_is_ambiguous(monkeypatch):
+    # Live shape for CID 2244 (verified 2026-11-29): the RN list carries
+    # every registry number, not a single primary CAS. Six of the seven
+    # entries pass the checksum, so the pre-existing ambiguous branch
+    # applies — no CAS is guessed (a wrong CAS is worse than a missing
+    # one). Picking the primary RN among several valid ones is a separate
+    # decision, not part of this URL fix.
+    xrefs = {"InformationList": {"Information": [
+        {"CID": 2244, "RN": [
+            "11126-35-5", "156865-15-5", "200-064-1", "50-78-2",
+            "921943-73-9", "98201-60-6", "99512-66-0",
+        ]},
+    ]}}
+    _stub(monkeypatch, xrefs=xrefs)
+    hit = _lookup_pubchem("aspirin")
+    assert hit is not None
+    assert hit["found"] is False and hit.get("ambiguous") is True
+    assert hit["candidates"] == [
+        "11126-35-5", "156865-15-5", "50-78-2",
+        "921943-73-9", "98201-60-6", "99512-66-0",
+    ]
+    # Extended fields still travel with the ambiguous hit.
+    assert hit["molar_mass"] == 180.16 and isinstance(hit["molar_mass"], float)

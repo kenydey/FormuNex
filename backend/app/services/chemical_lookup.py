@@ -257,6 +257,14 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
     - ``hba`` / ``rotatable_bonds`` follow PubChem's counting convention,
       which can differ from RDKit's (aspirin: HBA 4 vs RDKit 3,
       rotatable bonds 3 vs RDKit 2); the values are PubChem's, not RDKit's.
+    - CAS comes from the ``RN`` xref list (``/xrefs/RN/JSON``). The old
+      ``RegistryNumber`` xref type is deprecated and returns 400
+      ("Invalid xrefs type") live, so the PubChem tier's CAS was always
+      empty before this fix. Note the RN list is *all* registry numbers
+      for the compound, not a single primary CAS: several entries can
+      pass the checksum, and then the pre-existing ambiguous branch
+      applies (``found=False``, ``candidates`` listed) rather than
+      guessing — e.g. live CID 2244 returns 7 RNs, 6 checksum-valid.
     """
     encoded = quote(q.strip(), safe="")
     props_url = (
@@ -267,7 +275,7 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
     )
     cas_url = (
         f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{encoded}"
-        "/xrefs/RegistryNumber/JSON"
+        "/xrefs/RN/JSON"
     )
     try:
         with make_client(timeout=12.0) as client:
@@ -280,7 +288,7 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
             # P2-C16: cross-check by CID. The name query can match several
             # compounds; the xrefs response is for the name too, so its
             # first entry may belong to a DIFFERENT compound than the
-            # props row. Only accept RegistryNumbers from the entry whose
+            # props row. Only accept RNs from the entry whose
             # CID equals the props row's CID; on mismatch no CAS is
             # adopted (a wrong CAS is worse than a missing one).
             cid = row.get("CID")
@@ -293,11 +301,11 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
                 if cid is not None:
                     info = next((i for i in info_list if i.get("CID") == cid), None)
                     if info is None:
-                        cas_note = "RegistryNumber 的 CID 与属性 CID 不一致，未采纳"
+                        cas_note = "RN 的 CID 与属性 CID 不一致，未采纳"
                         info = {}
                 else:
                     info = info_list[0] if info_list else {}
-                nums = info.get("RegistryNumber", []) or []
+                nums = info.get("RN", []) or []
                 from .plm.regulatory.cas import is_valid as cas_is_valid
 
                 valid = [str(n) for n in nums if cas_is_valid(str(n))]
