@@ -458,6 +458,12 @@ def mol_descriptors(smiles: str) -> dict[str, float] | None:
     Returns {mol_wt, logp, tpsa, hbd, hba, arom_rings} or None when RDKit is
     unavailable or the SMILES does not parse.  Deterministic and local — used
     by the opt-in v2 feature set in ``domain.features``.
+
+    Algorithm label: ``logp`` here is the RDKit **Crippen** estimate
+    (``Descriptors.MolLogP``), NOT PubChem XLogP3 — the two must never be
+    mixed (PubChem XLogP3 lives in ``chemical_lookup`` hits as ``xlogp3``;
+    aspirin: Crippen 1.31 vs XLogP3 1.2). The ``hba`` / ``tpsa`` counts here
+    likewise follow RDKit's convention, which can differ from PubChem's.
     """
     smiles = (smiles or "").strip()
     if not smiles or not gateway_enabled():

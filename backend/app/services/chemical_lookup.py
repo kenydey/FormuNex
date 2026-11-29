@@ -52,6 +52,43 @@ def _cache_put(key: str, payload: dict[str, Any]) -> dict[str, Any]:
     return cache_put(_CACHE, key, payload)
 
 
+def _to_float(value: object) -> float | None:
+    """Coerce a PubChem PUG value to float; missing / unparseable → None.
+
+    PUG-REST returns numbers as strings (e.g. ``MolecularWeight`` is
+    ``"180.16"``); a raw string leaking into ``molar_mass`` breaks numeric
+    downstream use (``float`` arithmetic, pydantic ``float`` fields) — the
+    same string-vs-number schema trap dshchem hit with ``mw``. Fail-open:
+    never raise here, the field just stays ``None``.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _to_int(value: object) -> int | None:
+    """Coerce a PubChem PUG count to int; missing / unparseable → None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except ValueError:
+            return None
+    return None
+
+
 def _zh_from_query(q: str) -> str:
     parts = _CJK_RE.findall(q)
     return "".join(parts) if parts else ""
@@ -188,11 +225,45 @@ def _lookup_local_library(q: str) -> dict[str, Any] | None:
         return degrade_return(logger, exc, "local library lookup failed", None)
 
 
+def _canonical_smiles(row: dict[str, Any]) -> str | None:
+    """Canonical SMILES from a PUG property row.
+
+    Live PUG-REST returns the canonical SMILES under the key
+    ``ConnectivitySMILES`` (requesting the property ``CanonicalSMILES``
+    does not change the key); accept that key first, ``CanonicalSMILES``
+    only as a fallback for any future/other payload shape.
+    """
+    return row.get("ConnectivitySMILES") or row.get("CanonicalSMILES") or None
+
+
 def _lookup_pubchem(q: str) -> dict[str, Any] | None:
+    """PubChem PUG-REST tier (dshchem A2: extended property set).
+
+    One property call fetches the base triple (formula / weight / IUPAC
+    name) plus XLogP3, TPSA, H-bond donor/acceptor counts, rotatable-bond
+    count, canonical SMILES and InChIKey — no extra request.
+
+    Algorithm labelling (never mix the two logP values):
+
+    - ``xlogp3`` is PubChem **XLogP3** (atom-additive, PubChem's own
+      model); ``xlogp3_algorithm`` says so explicitly. Live-verified
+      PUG-REST quirk: the request property is named ``XLogP`` (``XLogP3``
+      is rejected as "Invalid property") and its value IS the XLogP3
+      estimate; the canonical SMILES likewise arrives under the response
+      key ``ConnectivitySMILES``, not ``CanonicalSMILES``.
+    - ``chemtools.mol_descriptors()["logp"]`` is the RDKit **Crippen**
+      estimate (``Descriptors.MolLogP``). Aspirin: XLogP3 1.2 vs Crippen
+      1.31 — same molecule, different algorithms, different numbers.
+    - ``hba`` / ``rotatable_bonds`` follow PubChem's counting convention,
+      which can differ from RDKit's (aspirin: HBA 4 vs RDKit 3,
+      rotatable bonds 3 vs RDKit 2); the values are PubChem's, not RDKit's.
+    """
     encoded = quote(q.strip(), safe="")
     props_url = (
         f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{encoded}"
-        "/property/MolecularFormula,MolecularWeight,IUPACName/JSON"
+        "/property/MolecularFormula,MolecularWeight,IUPACName,XLogP,TPSA,"
+        "HBondDonorCount,HBondAcceptorCount,RotatableBondCount,"
+        "CanonicalSMILES,InChIKey/JSON"
     )
     cas_url = (
         f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{encoded}"
@@ -237,8 +308,16 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
                         "iupac_name": row.get("IUPACName") or q,
                         "zh_name": _zh_from_query(q),
                         "formula": row.get("MolecularFormula") or "",
-                        "smiles": None,
-                        "molar_mass": row.get("MolecularWeight"),
+                        "smiles": _canonical_smiles(row),
+                        "canonical_smiles": _canonical_smiles(row),
+                        "molar_mass": _to_float(row.get("MolecularWeight")),
+                        "xlogp3": _to_float(row.get("XLogP")),
+                        "xlogp3_algorithm": "PubChem XLogP3",
+                        "tpsa": _to_float(row.get("TPSA")),
+                        "hbd": _to_int(row.get("HBondDonorCount")),
+                        "hba": _to_int(row.get("HBondAcceptorCount")),
+                        "rotatable_bonds": _to_int(row.get("RotatableBondCount")),
+                        "inchikey": row.get("InChIKey") or None,
                         "found": False,
                         "ambiguous": True,
                         "candidates": valid,
@@ -254,8 +333,18 @@ def _lookup_pubchem(q: str) -> dict[str, Any] | None:
                 "iupac_name": row.get("IUPACName") or q,
                 "zh_name": _zh_from_query(q),
                 "formula": row.get("MolecularFormula") or "",
-                "smiles": None,
-                "molar_mass": row.get("MolecularWeight"),
+                "smiles": _canonical_smiles(row),
+                "canonical_smiles": _canonical_smiles(row),
+                "molar_mass": _to_float(row.get("MolecularWeight")),
+                # PubChem XLogP3 — NOT the RDKit Crippen logp in
+                # chemtools.mol_descriptors(); see the function docstring.
+                "xlogp3": _to_float(row.get("XLogP")),
+                "xlogp3_algorithm": "PubChem XLogP3",
+                "tpsa": _to_float(row.get("TPSA")),
+                "hbd": _to_int(row.get("HBondDonorCount")),
+                "hba": _to_int(row.get("HBondAcceptorCount")),
+                "rotatable_bonds": _to_int(row.get("RotatableBondCount")),
+                "inchikey": row.get("InChIKey") or None,
                 "found": True,
                 "source": "pubchem",
                 "suppliers": suppliers,
