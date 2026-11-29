@@ -182,7 +182,7 @@ def _run_with_timeout(fn: Callable[[], T], default: T) -> T:
 # or the two collide and the second lookup silently returns the first molecule's
 # result for the whole TTL.
 _CASE_SENSITIVE_TOOLS = frozenset(
-    {"mol_similarity", "mol_descriptors", "func_groups", "patent_check"}
+    {"mol_similarity", "mol_descriptors", "func_groups", "func_group_counts", "patent_check"}
 )
 
 
@@ -447,6 +447,118 @@ def func_groups(smiles: str) -> list[str]:
         return _rdkit_func_groups(smiles)
 
     return _cached("func_groups", smiles, compute) or []
+
+
+# ── 24-class functional-group catalog (dshchem A4) ───────────────────────────
+#
+# Borrowed idea (not verbatim code): dshchem ``chem_engine.py:427-452``
+# ``FG_SMARTS`` + ``op_functional_groups`` (``GetSubstructMatches`` count).
+# Class list and order follow that table; every pattern was re-verified
+# against known molecules in this repo (see
+# ``tests/test_dshchem_a4_functional_groups.py``) and six of them were
+# corrected — dshchem's originals are wrong or incomplete there:
+#
+# * ``aldehyde``: dshchem ``[CX3H1](=O)[#6]`` misses formaldehyde (no carbon
+#   substituent) — a ``[CX3H2](=O)`` branch was added; ketones (H0) still
+#   do not match.
+# * ``secondary_amine`` / ``tertiary_amine``: dshchem required all-carbon
+#   neighbours to be ``[CX4]``, so N-aryl amines were missed (N-methylaniline,
+#   N,N-dimethylaniline, triphenylamine) — aromatic ``cX3`` neighbours are
+#   now allowed. Carbonyl carbon (``CX3``) is still excluded, so amides
+#   (acetanilide, N,N-dimethylacetamide) are not counted as amines.
+# * ``azide``: dshchem ``[NX1-]=[NX2+]=[NX1]`` has the charge/degree pattern
+#   backwards — a real azide is R-N=[N+]=[N-] (attached N degree 2, neutral)
+#   — and matches nothing. Corrected to ``[NX2]=[NX2+]=[NX1-]`` (verified
+#   once for both resonance depictions; the two-branch ``$()`` alternative
+#   double-counts and was rejected).
+# * ``ether`` / ``thioether``: dshchem required ``[CX4]`` neighbours, so aryl
+#   ethers were missed (anisole, diphenyl ether, thioanisole) — any carbon
+#   is now allowed, but the ester/thioester O/S is excluded
+#   (``!$(OC=O)`` / ``!$(SC=O)``) so an ester alkoxy O is not counted as
+#   an ether.
+# * ``sulfone``: dshchem ``[$([SX4](=O)(=O)[#6])]`` also matches sulfonamides
+#   (their S has a carbon neighbour) — N-attached S is now excluded
+#   (``!$(S[N])``). The ``$()`` single-atom anchor is load-bearing: a bare
+#   ``[SX4]...[#6]`` pattern counts once per S-C bond, so dimethyl sulfone
+#   would count 2 instead of 1.
+# * ``aromatic_ring``: dshchem ``[a]`` counts aromatic *atoms* (benzene -> 6),
+#   not rings. It has no SMARTS here (``None``) and is counted per ring via
+#   ``CalcNumAromaticRings`` (benzene -> 1, naphthalene -> 2). The name is
+#   kept as ``aromatic_ring`` with ring semantics, pinned by tests.
+FUNCTIONAL_GROUP_SMARTS: dict[str, str | None] = {
+    "ketone": "[#6][CX3](=O)[#6]",
+    "aldehyde": "[$([CX3H1](=O)[#6]),$([CX3H2](=O))]",
+    "ester": "[#6][CX3](=O)[OX2][#6]",
+    "carboxylic_acid": "[CX3](=O)[OX2H1]",
+    "amide": "[CX3](=O)[NX3]",
+    "nitrile": "[CX2]#[NX1]",
+    "alcohol": "[OX2H][CX4]",
+    "phenol": "[OX2H][cX3]",
+    "primary_amine": "[NX3H2][CX4]",
+    "secondary_amine": "[NX3H1]([CX4,cX3])[CX4,cX3]",
+    "tertiary_amine": "[NX3]([CX4,cX3])([CX4,cX3])[CX4,cX3]",
+    "aniline": "[NX3H2][cX3]",
+    "nitro": "[$([NX3+](=O)[O-]),$([NX3](=O)=O)]",
+    "azide": "[NX2]=[NX2+]=[NX1-]",
+    "aryl_halide": "[cX3][F,Cl,Br,I]",
+    "alkyl_halide": "[CX4][F,Cl,Br,I]",
+    "alkene": "[CX3]=[CX3]",
+    "alkyne": "[CX2]#[CX2]",
+    "ether": "[OX2;!$(OC=O)]([#6])[#6]",
+    "thioether": "[SX2;!$(SC=O)]([#6])[#6]",
+    "sulfonamide": "[$([SX4](=O)(=O)[NX3])]",
+    "sulfone": "[$([SX4;!$(S[N])](=O)(=O)[#6])]",
+    "boronic_acid": "[BX3]([OX2H])[OX2H]",
+    "aromatic_ring": None,
+}
+
+
+def _rdkit_functional_group_counts(smiles: str) -> dict[str, int] | None:
+    try:
+        from rdkit import Chem  # type: ignore
+        from rdkit.Chem import rdMolDescriptors  # type: ignore
+
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        counts: dict[str, int] = {}
+        for name, smarts in FUNCTIONAL_GROUP_SMARTS.items():
+            if smarts is None:
+                # aromatic_ring: per-ring count, not per aromatic atom —
+                # dshchem's "[a]" counts benzene as 6 (see the table comment).
+                n = int(rdMolDescriptors.CalcNumAromaticRings(mol))
+            else:
+                patt = Chem.MolFromSmarts(smarts)
+                if patt is None:
+                    continue
+                n = len(mol.GetSubstructMatches(patt))
+            if n:
+                counts[name] = n
+        return counts
+    except Exception as exc:
+        return degrade_return(logger, exc, "rdkit functional group counts failed", None)
+
+
+def functional_group_counts(smiles: str) -> dict[str, int] | None:
+    """Per-class functional-group counts for *smiles* (local RDKit, cached).
+
+    Returns ``{class: count}`` with only the classes present (count > 0),
+    in the 24-class catalog order of ``FUNCTIONAL_GROUP_SMARTS``; returns
+    ``None`` when the gateway is disabled, RDKit is unavailable, or the
+    SMILES does not parse. ``aromatic_ring`` is a *ring* count (benzene 1,
+    naphthalene 2), not an aromatic-atom count. Pure pattern matching —
+    counts are computed on demand and never persisted — for substitute
+    screening (filter candidates by functional group) and substance pages
+    (show the functional-group composition).
+    """
+    smiles = (smiles or "").strip()
+    if not smiles or not gateway_enabled():
+        return None
+
+    def compute() -> dict[str, int] | None:
+        return _rdkit_functional_group_counts(smiles)
+
+    return _cached("func_group_counts", smiles, compute)
 
 
 DESCRIPTOR_NAMES = ("mol_wt", "logp", "tpsa", "hbd", "hba", "arom_rings")
