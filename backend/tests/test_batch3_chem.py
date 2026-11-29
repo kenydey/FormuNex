@@ -102,8 +102,11 @@ def _pubchem(monkeypatch, props, xrefs):
 
 
 def test_pubchem_cid_mismatch_adopts_no_cas(monkeypatch):
+    # dshchem follow-up fix (approved behaviour change): the mock xrefs
+    # key is "RN" — the old "RegistryNumber" xref type returns 400 live,
+    # so the real PUG response carries "RN". Assertions unchanged.
     props = {"PropertyTable": {"Properties": [{"CID": 123, "IUPACName": "X", "MolecularFormula": "H2O"}]}}
-    xrefs = {"InformationList": {"Information": [{"CID": 999, "RegistryNumber": ["1317-36-8"]}]}}
+    xrefs = {"InformationList": {"Information": [{"CID": 999, "RN": ["1317-36-8"]}]}}
     _pubchem(monkeypatch, props, xrefs)
     hit = _lookup_pubchem("X")
     assert hit and hit["cas"] == "" and "cas_note" in hit
@@ -111,7 +114,7 @@ def test_pubchem_cid_mismatch_adopts_no_cas(monkeypatch):
 
 def test_pubchem_multiple_valid_cas_is_ambiguous(monkeypatch):
     props = {"PropertyTable": {"Properties": [{"CID": 123, "IUPACName": "X", "MolecularFormula": "H2O"}]}}
-    xrefs = {"InformationList": {"Information": [{"CID": 123, "RegistryNumber": ["1317-36-8", "7440-43-9"]}]}}
+    xrefs = {"InformationList": {"Information": [{"CID": 123, "RN": ["1317-36-8", "7440-43-9"]}]}}
     _pubchem(monkeypatch, props, xrefs)
     hit = _lookup_pubchem("X")
     assert hit and hit["found"] is False and hit.get("ambiguous") is True
@@ -119,7 +122,7 @@ def test_pubchem_multiple_valid_cas_is_ambiguous(monkeypatch):
 
 def test_pubchem_invalid_cas_filtered(monkeypatch):
     props = {"PropertyTable": {"Properties": [{"CID": 123, "IUPACName": "X", "MolecularFormula": "H2O"}]}}
-    xrefs = {"InformationList": {"Information": [{"CID": 123, "RegistryNumber": ["123-45-6", "1317-36-8"]}]}}
+    xrefs = {"InformationList": {"Information": [{"CID": 123, "RN": ["123-45-6", "1317-36-8"]}]}}
     _pubchem(monkeypatch, props, xrefs)
     hit = _lookup_pubchem("X")
     assert hit and hit["cas"] == "1317-36-8"
