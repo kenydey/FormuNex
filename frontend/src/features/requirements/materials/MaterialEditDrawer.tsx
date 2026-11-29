@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 import { call } from "@/api/client";
 import { useSession } from "@/app/session";
 import { EditableRows } from "@/shared/EditableRows";
-import { SmilesDrawing } from "@/shared/Markdown";
+import { StructureSvg } from "@/shared/StructureSvg";
 import { StructureEditorModal } from "@/shared/StructureEditor";
 import { errorText } from "@/shared/feedback";
 import {
@@ -110,7 +110,7 @@ export function MaterialEditDrawer({ open, material, onClose, onSaved }: {
           {numField("voc_contrib", t("requirements.mat.voc", "VOC 贡献 g/L"))}
           {numField("density_gcm3", t("requirements.mat.density", "密度 g/cm³"))}
         </Row>
-        {d.smiles?.trim() && <Form.Item label={t("requirements.mat.structure", "结构")}><SmilesDrawing smiles={d.smiles.trim()} /></Form.Item>}
+        {d.smiles?.trim() && <Form.Item label={t("requirements.mat.structure", "结构")}><StructureSvg smiles={d.smiles.trim()} /></Form.Item>}
       </Form>
       <Typography.Title level={5}>{t("requirements.mat.suppliers", "供应商（{{n}} 家）", { n: d.suppliers_json.length })}</Typography.Title>
       <Typography.Paragraph type="secondary">{t("requirements.mat.suppliers_help", "价格 / 交期 / MOQ 仅手工录入；保存时同步写入归一化供应商表。")}</Typography.Paragraph>

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,37 @@ class EnrichMaterialsRequest(BaseModel):
 class EnrichMaterialsResponse(BaseModel):
     materials: list[MaterialSpec]
     warnings: list[str] = Field(default_factory=list)
+
+
+@router.get("/chemistry/structure-svg", response_class=Response)
+def structure_svg_endpoint(
+    smiles: str | None = Query(default=None, description="分子 SMILES，如 CC(=O)Oc1ccccc1C(=O)O"),
+) -> Response:
+    """2D 结构图 SVG 渲染（dshchem A3）：进程内直接调 RDKit MolDraw2DSVG(480×360)，不存文件、不建索引。
+
+    非法 SMILES 与缺参均返回结构化 4xx 错误（detail），不返回 500。
+    """
+    if not smiles or not smiles.strip():
+        raise HTTPException(status_code=400, detail="缺少 smiles 查询参数")
+    cleaned = smiles.strip()
+    if len(cleaned) > 2000:
+        raise HTTPException(status_code=400, detail="smiles 过长（上限 2000 字符）")
+    try:
+        from rdkit import Chem  # type: ignore
+        from rdkit.Chem.Draw import rdMolDraw2D  # type: ignore
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="结构渲染不可用：后端未安装 RDKit") from exc
+    mol = Chem.MolFromSmiles(cleaned)
+    if mol is None:
+        raise HTTPException(status_code=400, detail=f"无效 SMILES：{cleaned[:200]}")
+    drawer = rdMolDraw2D.MolDraw2DSVG(480, 360)
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    return Response(
+        content=drawer.GetDrawingText(),
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/chemical/lookup")
