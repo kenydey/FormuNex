@@ -13,6 +13,7 @@ from loguru import logger
 
 from ..config import get_settings
 from .chem_common import _match_catalog, cache_get, cache_put
+from .chemical_lookup import _to_float
 from .errors import degrade_return
 from .http_safe import make_client
 
@@ -177,7 +178,11 @@ def pubchem_similar_by_smiles(
                 "smiles": smi,
                 "cid": cid_i,
                 "formula": str(row.get("MolecularFormula") or "") or None,
-                "molar_mass": row.get("MolecularWeight"),
+                # dshchem follow-up fix 2: PUG returns MolecularWeight as a
+                # string ("46.07"); normalise at the source like A2 did for
+                # chemical_lookup — a raw string leaking into molar_mass
+                # breaks numeric downstream use.
+                "molar_mass": _to_float(row.get("MolecularWeight")),
                 "similarity": round(similarity, 4),
                 "source": "pubchem_similar",
                 "in_catalog": False,
