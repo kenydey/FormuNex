@@ -152,6 +152,155 @@ def structural_score(
     return (round(total / weight, 4) if weight else 0.0), parts
 
 
+# dshchem A1: MCS + Butina 聚类（替代物搜索增强）。两个纯函数，只做
+# RDKit 确定性计算，不读库、不写库、不建索引；调用方在排序/解释环节
+# 即时调用。Murcko 骨架不借（api/chemistry.py:124 已有）。
+_MCS_TIMEOUT_DEFAULT = 10
+_MCS_TIMEOUT_MIN = 1
+_MCS_TIMEOUT_MAX = 300
+
+# dshchem A1 调用点开关（默认开）：False 即回退到既有排序/展示（不附加任何
+# A1 键）。用模块级开关而不用 find_substitutes 参数 —— P3-2 拆分测试
+# （tests/test_review_wave3_formulation.py）钉死了 find_substitutes 的签名
+# 与返回顶层键，加参数或加顶层键都会破该契约；因此 A1 富化只写候选行内键，
+# 不动签名、不动顶层键。
+STRUCTURE_ENRICHMENT_ENABLED = True
+
+
+def _clamp_mcs_timeout(timeout: object) -> int:
+    """dshchem 口径：MCS 超时钳制到 1–300 秒；非法值回默认 10 秒。"""
+    try:
+        value = int(timeout)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return _MCS_TIMEOUT_DEFAULT
+    return max(_MCS_TIMEOUT_MIN, min(value, _MCS_TIMEOUT_MAX))
+
+
+def mcs_between(smiles_a: str, smiles_b: str, *, timeout: int = _MCS_TIMEOUT_DEFAULT) -> dict:
+    """最大公共子结构（RDKit ``rdFMCS.FindMCS``，dshchem ``op_mcs`` 口径）。
+
+    成功：``{"ok": True, "smarts", "num_atoms", "num_bonds", "canceled": False,
+    "smiles_a", "smiles_b"}``（后两者为规范 SMILES）。
+    超时：``canceled: True`` 而非抛错，调用方须自查 ``canceled``（dshchem
+    同款语义：超时是结果，不是错误）。
+    非法 SMILES / RDKit 缺失 / 计算异常：一律结构化失败
+    （``{"ok": False, "error": ...}``），永不抛错。
+    """
+    if not isinstance(smiles_a, str) or not smiles_a.strip():
+        return {"ok": False, "error": "invalid_smiles", "which": "a"}
+    if not isinstance(smiles_b, str) or not smiles_b.strip():
+        return {"ok": False, "error": "invalid_smiles", "which": "b"}
+    try:
+        from rdkit import Chem  # type: ignore
+        from rdkit.Chem import rdFMCS  # type: ignore
+    except Exception:
+        return {"ok": False, "error": "rdkit_unavailable"}
+    mol_a = Chem.MolFromSmiles(smiles_a.strip())
+    if mol_a is None:
+        return {"ok": False, "error": "invalid_smiles", "which": "a"}
+    mol_b = Chem.MolFromSmiles(smiles_b.strip())
+    if mol_b is None:
+        return {"ok": False, "error": "invalid_smiles", "which": "b"}
+    try:
+        mcs = rdFMCS.FindMCS(
+            [mol_a, mol_b],
+            timeout=_clamp_mcs_timeout(timeout),
+            ringMatchesRingOnly=True,
+            completeRingsOnly=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": "mcs_failed", "detail": str(exc)}
+    return {
+        "ok": True,
+        "smarts": mcs.smartsString,
+        "num_atoms": int(mcs.numAtoms),
+        "num_bonds": int(mcs.numBonds),
+        "canceled": bool(mcs.canceled),
+        "smiles_a": Chem.MolToSmiles(mol_a),
+        "smiles_b": Chem.MolToSmiles(mol_b),
+    }
+
+
+def cluster_candidates(smiles_list: list, cutoff: float = 0.4) -> dict:
+    """Butina 聚类（RDKit，dshchem ``op_cluster`` 口径，Murcko 统计除外）。
+
+    指纹：Morgan radius=2 / 2048bit（与
+    ``services.kg.formulation_similarity`` 同口径）；显式传 Tanimoto
+    距离 ``1 - similarity``、阈值 ``1 - cutoff``（Butina 是距离语义，
+    默认欧氏距离对 2048bit 指纹无意义，必须显式传）。
+    每簇 ``representative`` 为簇内首个成员（Butina 簇首即簇中心）。
+    ``cutoff`` 须在 (0, 1] 内，否则 ``ValueError``；空列表 / 全非法 /
+    RDKit 缺失返回结构化失败（``{"ok": False, "error": ...}``），不抛错。
+    """
+    if isinstance(smiles_list, str):
+        raise TypeError("smiles_list must be a list of SMILES strings, not a single string")
+    try:
+        cutoff_f = float(cutoff)
+    except (TypeError, ValueError):
+        raise ValueError("cutoff must be a number in (0, 1]") from None
+    if not 0.0 < cutoff_f <= 1.0:
+        raise ValueError(f"cutoff must be in (0, 1], got {cutoff!r}")
+    items = list(smiles_list or [])
+    if not items:
+        return {
+            "ok": False, "error": "empty_smiles_list", "cutoff": cutoff_f,
+            "clusters": [], "num_clusters": 0, "num_valid": 0,
+            "num_invalid": 0, "invalid": [], "num_singletons": 0,
+        }
+    try:
+        from rdkit import Chem, DataStructs  # type: ignore
+        from rdkit.ML.Cluster import Butina  # type: ignore
+
+        from .fingerprints import morgan_bitvect
+    except Exception:
+        return {
+            "ok": False, "error": "rdkit_unavailable", "cutoff": cutoff_f,
+            "clusters": [], "num_clusters": 0, "num_valid": 0,
+            "num_invalid": len(items), "invalid": list(items), "num_singletons": 0,
+        }
+    mols: list = []
+    invalid: list = []
+    for entry in items:
+        mol = Chem.MolFromSmiles(entry.strip()) if isinstance(entry, str) else None
+        if mol is None:
+            invalid.append(entry)
+        else:
+            mols.append(mol)
+    if not mols:
+        return {
+            "ok": False, "error": "no_valid_smiles", "cutoff": cutoff_f,
+            "clusters": [], "num_clusters": 0, "num_valid": 0,
+            "num_invalid": len(invalid), "invalid": invalid, "num_singletons": 0,
+        }
+    fps = [morgan_bitvect(mol) for mol in mols]
+
+    def _tanimoto_distance(a: object, b: object) -> float:
+        return 1.0 - float(DataStructs.TanimotoSimilarity(a, b))
+
+    raw_clusters = Butina.ClusterData(
+        fps, len(fps), 1.0 - cutoff_f, isDistData=False, distFunc=_tanimoto_distance
+    )
+    clusters = []
+    for index, members in enumerate(raw_clusters):
+        canonical = [Chem.MolToSmiles(mols[i]) for i in members]
+        clusters.append({
+            "id": index,
+            "members": canonical,
+            "representative": canonical[0],
+            "size": len(canonical),
+        })
+    return {
+        "ok": True,
+        "cutoff": cutoff_f,
+        "clusters": clusters,
+        "num_clusters": len(clusters),
+        "num_valid": len(mols),
+        "num_invalid": len(invalid),
+        "invalid": invalid,
+        "num_singletons": sum(1 for c in clusters if c["size"] == 1),
+    }
+
+
 def _delta_confidence(a: dict, b: dict) -> str:
     """How much resolution the predicted delta actually has.
 
@@ -847,6 +996,79 @@ def _llm_layer(
     return llm_rows, llm_meta
 
 
+def _enrich_candidate_structures(report: dict, original_spec: dict) -> None:
+    """dshchem A1：只在展示层做加法 —— MCS 解释 + Butina 分组去重。
+
+    只对已切片返回的 ``candidates``（展示集）计算；永不改排序、永不删行、
+    永不改既有键、不动顶层键。任一步失败即 fail-open（该步不附加任何键）。
+    只写候选行内键（开关开时才出现）：
+    - 每候选 ``mcs``：与目标物的共性子结构（见 :func:`mcs_between`；
+      目标物或候选无 SMILES 时不附该键）。
+    - 每候选 ``cluster_id`` / ``cluster_size`` / ``cluster_representative``：
+      Butina 簇归属；无 SMILES 的候选不参簇、不附该组键。去重展示 =
+      取 ``cluster_representative`` 不为 False 的行（每簇只留代表行 +
+      全部无 SMILES 行，保持原排序）。
+    """
+    displayed = report.get("candidates") or []
+    if not displayed:
+        return
+    from ..domain import knowledge
+
+    smiles_by_material: dict[str, str] = {}
+    for cand in displayed:
+        if not isinstance(cand, dict):
+            continue
+        spec = knowledge.RAW_MATERIALS.get(cand.get("material") or "") or {}
+        smi = spec.get("smiles")
+        if isinstance(smi, str) and smi.strip():
+            smiles_by_material[cand["material"]] = smi.strip()
+
+    target_smiles = original_spec.get("smiles") if isinstance(original_spec, dict) else None
+    target_smiles = target_smiles.strip() if isinstance(target_smiles, str) else ""
+    if target_smiles:
+        for cand in displayed:
+            if not isinstance(cand, dict):
+                continue
+            smi = smiles_by_material.get(cand.get("material") or "")
+            if smi:
+                cand["mcs"] = mcs_between(target_smiles, smi)
+
+    if not smiles_by_material:
+        return
+    try:
+        clustered = cluster_candidates(
+            [smiles_by_material[c["material"]] for c in displayed
+             if isinstance(c, dict) and c.get("material") in smiles_by_material],
+        )
+    except ValueError:
+        logger.debug("substitution: invalid cluster_cutoff, clustering skipped")
+        return
+    if not clustered.get("ok"):
+        return
+    try:
+        from rdkit import Chem  # type: ignore
+    except Exception:
+        return
+    canonical_by_material = {
+        name: Chem.MolToSmiles(Chem.MolFromSmiles(smi))
+        for name, smi in smiles_by_material.items()
+    }
+    cluster_of: dict[str, dict] = {}
+    for cluster in clustered["clusters"]:
+        for member in cluster["members"]:
+            cluster_of[member] = cluster
+    for cand in displayed:
+        if not isinstance(cand, dict):
+            continue
+        canon = canonical_by_material.get(cand.get("material") or "")
+        cluster = cluster_of.get(canon or "")
+        if cluster is None:
+            continue
+        cand["cluster_id"] = cluster["id"]
+        cand["cluster_size"] = cluster["size"]
+        cand["cluster_representative"] = canon == cluster["representative"]
+
+
 def find_substitutes(
     genome: FormulationGenome,
     slot_index: int,
@@ -887,6 +1109,14 @@ def find_substitutes(
     不带 ``feasible``，仅对有 CAS 的行附加 ``light_screen``（纯物质口径的
     RoHS/SVHC 存在性检查，见 ``_light_screen_rows``），不作 GHS 预览。
     调用方不得把外部行与已筛查候选等同采纳。
+
+    dshchem A1（默认开，由模块开关 ``STRUCTURE_ENRICHMENT_ENABLED`` 控制）：
+    给展示集的每候选附加与目标物的 MCS 共性子结构解释（行内 ``mcs`` 键）
+    与 Butina 分组（行内 ``cluster_id`` / ``cluster_representative`` /
+    ``cluster_size``；去重展示取 ``cluster_representative`` 不为 False
+    的行，每簇只留代表）。开关关即回退到既有排序/展示（不附加任何 A1 键，
+    ``candidates`` 内容与顺序与开关开时完全一致）。只做加法：不改排序、
+    不删行、不改签名、不动顶层键、不持久化；任一步失败 fail-open。
     """
     if not 0 <= slot_index < len(genome.slots):
         raise IndexError(f"slot index {slot_index} out of range")
@@ -945,7 +1175,7 @@ def find_substitutes(
         _mark_advisory(_rows)
         _light_screen_rows(_rows)
 
-    return {
+    report = {
         "original": original,
         "original_in_catalog": original_in_catalog,
         "slot_index": slot_index,
@@ -967,6 +1197,11 @@ def find_substitutes(
         "llm_meta": llm_meta,
         "layers_used": layers_used,
     }
+
+    # dshchem A1: 只在展示集上做加法富化（MCS 解释 + Butina 分组去重）。
+    if STRUCTURE_ENRICHMENT_ENABLED:
+        _enrich_candidate_structures(report, original_spec)
+    return report
 
 
 # 补齐计划 2-6/2-7: GHS 分类严重度比较（信号词 + 新增危害类别）。
