@@ -247,14 +247,18 @@ def cancel(session: Session, task_id: str, user_id: str, reason: str) -> LabTask
 
 
 def refresh_status(session: Session, t: LabTaskRow) -> None:
-    """pending_review → done once every requested metric has a reviewed value and nothing awaits review."""
+    """pending_review → done once every requested metric has a reviewed value and nothing requested awaits review."""
     if t.status != "pending_review":
         return
     sample = task_sample(session, t)
     rows = session.execute(select(MeasurementRow.metric, MeasurementRow.review_status).where(
         MeasurementRow.experiment_id == sample.experiment_id)).all()
+    requested = {r["metric"] for r in t.requested_metrics or []}
     reviewed = {m for m, st in rows if st == "reviewed"}
-    pending = any(st == "unreviewed" for _m, st in rows)
+    # B-02: only unreviewed values of *requested* metrics block completion.
+    # Extra metrics recorded outside the task sheet (record warns but keeps
+    # them) must not hold the task in pending_review forever.
+    pending = any(st == "unreviewed" for m, st in rows if m in requested)
     if not pending and all(r["metric"] in reviewed for r in t.requested_metrics or []):
         t.status = "done"
         t.updated_at = utcnow()
