@@ -69,14 +69,81 @@ def resolve_slot_identity(
                 smiles = str(hit.get("smiles") or "").strip()
             source = str(hit.get("source") or source)
 
+    # BUG-01 (review 2026-11-30): the query CID used to be hardcoded to
+    # None, so the CID self-exclusion in pubchem_similar_by_smiles never
+    # fired and the query compound itself came back as an "alternative".
+    # Resolve the real CID by structure identity (fastidentity/smiles);
+    # network=False stays catalog-only and keeps cid None. A lookup
+    # failure degrades to None — the canonical-SMILES second layer in
+    # pubchem_similar_by_smiles still applies, and fetch refuses to
+    # return rows when neither layer can verify self-exclusion.
+    cid: int | None = None
+    if network and smiles:
+        try:
+            cid = _pubchem_cid_for_smiles(smiles)
+        except Exception as exc:
+            logger.debug("query CID resolution failed ({})", exc)
+            cid = None
+
     return {
         "query": display,
         "cas_no": cas,
         "smiles": smiles or None,
-        "cid": None,
+        "cid": cid,
         "source": source if (cas or smiles) else "none",
         "resolved": bool(cas or smiles),
     }
+
+
+def _canonical_smiles(smiles: str) -> str | None:
+    """RDKit-canonical SMILES, or None when it cannot be computed.
+
+    Used as the local (no-network) second layer of query self-exclusion:
+    the PUG ``ConnectivitySMILES`` is canonical while the query string
+    usually is not, so a raw string comparison cannot tell them apart.
+    None means "unverifiable" (RDKit missing or SMILES unparseable),
+    never "different".
+    """
+    smi = (smiles or "").strip()
+    if not smi:
+        return None
+    try:
+        from rdkit import Chem  # type: ignore
+    except Exception:
+        return None
+    try:
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            return None
+        return str(Chem.MolToSmiles(mol))
+    except Exception:
+        return None
+
+
+def _pubchem_cid_for_smiles(smiles: str) -> int | None:
+    """Resolve the PubChem CID of a structure via fastidentity.
+
+    ``fastidentity/smiles`` matches by structure identity, so a
+    non-canonical query SMILES still resolves to the same CID that the
+    similarity endpoint returns for the query compound itself (live
+    verified 2026-12-01: ``CC(=O)Oc1ccccc1C(=O)O`` → CID 2244).
+    This resolves identity only — it never touches CAS selection (the
+    multi-RN primary-CAS question is a separate pending decision).
+    Any failure (unreachable, unknown compound, bad SMILES) degrades
+    to None; the caller must not treat None as "not the query".
+    """
+    smi = (smiles or "").strip()
+    if not smi:
+        return None
+    encoded = quote(smi, safe="")
+    data = _http_get_json(f"{_PUBCHEM}/compound/fastidentity/smiles/{encoded}/cids/JSON")
+    if not data:
+        return None
+    try:
+        cids = ((data or {}).get("IdentifierList") or {}).get("CID") or []
+        return int(cids[0]) if cids else None
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
 def _http_get_json(url: str, *, timeout: float = 12.0) -> dict[str, Any] | None:
@@ -211,9 +278,30 @@ def pubchem_similar_by_smiles(
         row["catalog_name"] = cat_name
         out.append(row)
 
-    # Drop the query structure itself when CanonicalSMILES matches.
-    filtered = [r for r in out if (r.get("smiles") or "") != smiles]
-    out = (filtered or out)[:lim]
+    # Drop the query structure itself. Two independent layers (BUG-01):
+    # (a) the CID exclusion above, effective now that the query CID is
+    # really resolved; (b) canonical-SMILES comparison, which still
+    # applies when the CID was unresolvable (PubChem unreachable for the
+    # identity call, or the compound unknown to PubChem) — the PUG
+    # ConnectivitySMILES is canonical while the query string usually is
+    # not, so a raw string comparison cannot be trusted here. The old
+    # ``(filtered or out)`` fallback is gone on purpose: when every
+    # returned row is the query itself, the correct answer is an empty
+    # list, not the query compound reintroduced as its own alternative.
+    query_canonical = _canonical_smiles(smiles)
+    if query_canonical is not None:
+        filtered = [
+            r
+            for r in out
+            if _canonical_smiles(str(r.get("smiles") or "")) != query_canonical
+        ]
+    else:
+        # RDKit unavailable or query SMILES unparseable: keep the exact
+        # string comparison as a last resort (it still drops the
+        # verbatim-self row). Rows whose SMILES cannot be canonicalised
+        # are kept — an unparseable row cannot be proven to be the query.
+        filtered = [r for r in out if (r.get("smiles") or "") != smiles]
+    out = filtered[:lim]
 
     return _cache_put(cache_key, out)
 
@@ -258,6 +346,26 @@ def fetch_external_alternatives(
                 "queried": False,
                 "count": 0,
                 "skipped_reason": "无法解析 SMILES（聚合物/商品名常见）；仅展示库内候选",
+                "provider": "pubchem_fastsimilarity_2d",
+            },
+        }
+
+    # BUG-01 degradation: when neither self-exclusion layer can verify
+    # the query — no CID (identity lookup failed) and the query SMILES
+    # cannot be canonicalised locally (RDKit missing / unparseable) —
+    # do not return similarity rows at all. Returning them would risk
+    # silently presenting the query compound as its own alternative.
+    # This is fail-closed and explicit: the meta reason says why the
+    # external layer was skipped instead of returning suspect rows.
+    if identity.get("cid") is None and _canonical_smiles(smiles) is None:
+        return {
+            "identity": identity,
+            "external": [],
+            "external_meta": {
+                "enabled": True,
+                "queried": False,
+                "count": 0,
+                "skipped_reason": "无法确认查询物 CID 且本地无法规范化 SMILES，无法保证排除查询物本身；仅展示库内候选",
                 "provider": "pubchem_fastsimilarity_2d",
             },
         }
