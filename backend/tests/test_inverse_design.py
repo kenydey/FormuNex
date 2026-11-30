@@ -205,6 +205,44 @@ def test_pareto_ranks_empty():
     assert compute_pareto_ranks([], []) == []
 
 
+# ── OPT-1: slot bounds are per slot, not per role ───────────────────────────
+
+
+def test_slot_bounds_are_per_slot_not_per_role():
+    """OPT-1: two filler slots must not share one bound.
+
+    Role-keyed bounds let the later filler slot (Fumed silica 2%) overwrite
+    the earlier one's window, so Talc 12% was clamped to (1.0, 3.0) instead
+    of its own (6.0, 18.0). Bounds are keyed by slot index now."""
+    from app.pipeline import reconstruct
+    from app.services.inverse_design import _clamp, _slot_bounds
+
+    req = Requirement(domain=ProductDomain.anticorrosion_coating)
+    base = reconstruct.genome_from_requirement(req)
+    bounds = _slot_bounds(base, req)
+    assert len(bounds) == len(base.slots)
+    talc_idx = next(i for i, s in enumerate(base.slots) if s.material == "Talc")
+    silica_idx = next(
+        i for i, s in enumerate(base.slots) if s.material == "Fumed silica"
+    )
+    assert bounds[talc_idx] == (6.0, 18.0)
+    assert bounds[silica_idx] == (1.0, 3.0)
+    assert _clamp(12.0, talc_idx, bounds) == 12.0
+    assert _clamp(2.0, silica_idx, bounds) == 2.0
+
+
+def test_slot_bounds_cover_every_slot_in_every_domain():
+    """OPT-1: no domain's baseline may lose a slot to a same-role collision
+    (degreaser has three builder slots, surface_treatment three active)."""
+    from app.pipeline import reconstruct
+    from app.services.inverse_design import _slot_bounds
+
+    for domain in ProductDomain:
+        req = Requirement(domain=domain)
+        base = reconstruct.genome_from_requirement(req)
+        assert len(_slot_bounds(base, req)) == len(base.slots), domain
+
+
 # ── endpoint ─────────────────────────────────────────────────────────────────
 
 

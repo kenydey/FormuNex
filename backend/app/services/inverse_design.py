@@ -236,8 +236,10 @@ def _swappable_indices(genome: FormulationGenome) -> list[int]:
     return [i for i, slot in enumerate(genome.slots) if id(slot) in swappable]
 
 
-def _slot_bounds(base: FormulationGenome, req: Requirement) -> dict[str, tuple[float, float]]:
-    """Per-role wt% window the search may explore, keyed by role.
+def _slot_bounds(
+    base: FormulationGenome, req: Requirement
+) -> dict[int, tuple[float, float]]:
+    """Per-slot wt% window the search may explore, keyed by slot index.
 
     The mechanistic predictor is a set of linear expressions fitted around the
     template compositions; it has no validity domain and will happily
@@ -248,6 +250,13 @@ def _slot_bounds(base: FormulationGenome, req: Requirement) -> dict[str, tuple[f
 
     Uses the declared DOE lever range where one exists, else ±50% of the
     baseline amount.
+
+    Keyed by slot index, not by role: the same role may occupy several slots
+    (the default anticorrosion baseline has two filler slots, Talc 12% and
+    Fumed silica 2%), and a role-keyed dict lets the later slot overwrite
+    the earlier one's window — Talc was clamped to the (1.0, 3.0) window
+    belonging to Fumed silica. Genetic operators preserve slot order, so the
+    index stays attached to the same slot through crossover and mutation.
     """
     from ..domain.project_spec import resolve_levers
     from ..pipeline import reconstruct
@@ -260,19 +269,21 @@ def _slot_bounds(base: FormulationGenome, req: Requirement) -> dict[str, tuple[f
     except Exception as exc:
         logger.debug("inverse design: lever bounds unavailable ({})", exc)
 
-    bounds: dict[str, tuple[float, float]] = {}
-    for slot in base.slots:
+    bounds: dict[int, tuple[float, float]] = {}
+    for idx, slot in enumerate(base.slots):
         if slot.material in lever_bounds:
             low, high = lever_bounds[slot.material]
         else:
             current = slot.weight_pct
             low, high = current * 0.5, current * 1.5
-        bounds[slot.role] = (max(0.0, low), max(high, low + 0.1))
+        bounds[idx] = (max(0.0, low), max(high, low + 0.1))
     return bounds
 
 
-def _clamp(value: float, role: str, bounds: dict[str, tuple[float, float]]) -> float:
-    low, high = bounds.get(role, (0.0, 100.0))
+def _clamp(
+    value: float, slot_index: int, bounds: dict[int, tuple[float, float]]
+) -> float:
+    low, high = bounds.get(slot_index, (0.0, 100.0))
     return round(min(max(value, low), high), 4)
 
 
@@ -298,7 +309,7 @@ def _mutate(
     req: Requirement,
     rng: random.Random,
     pools: dict[str, list[str]],
-    bounds: dict[str, tuple[float, float]],
+    bounds: dict[int, tuple[float, float]],
 ) -> FormulationGenome:
     indices = _swappable_indices(genome)
     if not indices:
@@ -314,7 +325,9 @@ def _mutate(
             slot.material = rng.choice(pool)
         else:
             step = max(slot.weight_pct * _JITTER_FRACTION, 0.1)
-            slot.weight_pct = _clamp(slot.weight_pct + rng.gauss(0.0, step), slot.role, bounds)
+            slot.weight_pct = _clamp(
+                slot.weight_pct + rng.gauss(0.0, step), idx, bounds
+            )
     return genome.model_copy(update={"slots": _dedupe_materials(slots)})
 
 
@@ -387,7 +400,7 @@ def _random_genome(
     base: FormulationGenome,
     rng: random.Random,
     pools: dict[str, list[str]],
-    bounds: dict[str, tuple[float, float]],
+    bounds: dict[int, tuple[float, float]],
 ) -> FormulationGenome:
     slots = [s.model_copy(deep=True) for s in base.slots]
     for idx in _swappable_indices(base):
@@ -396,7 +409,7 @@ def _random_genome(
         pool = [m for m in (pools.get(slot.role) or []) if m not in taken]
         if pool:
             slot.material = rng.choice(pool)
-        slot.weight_pct = _clamp(slot.weight_pct * rng.uniform(0.6, 1.4), slot.role, bounds)
+        slot.weight_pct = _clamp(slot.weight_pct * rng.uniform(0.6, 1.4), idx, bounds)
     return base.model_copy(update={"slots": _dedupe_materials(slots)})
 
 
