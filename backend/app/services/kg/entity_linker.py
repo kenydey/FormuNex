@@ -35,6 +35,35 @@ def _catalog_entity_id(catalog_key: str) -> str:
     return f"chem:catalog:{safe}"
 
 
+# KB-01（2026-11-30 全面审查）：通用中文材料类名。
+# 目录 RAW_MATERIALS 只覆盖具体物质/牌号（且 25/41 条无 zh_name），真实中文
+# chunk 里高频的类名（环氧树脂/硅烷/铬酸盐/聚酰胺/固化剂…）在任何提及来源
+# 里都不存在，致关系抽取提及饥饿、边恒为 0。
+# 此表只含类名本身，不附 CAS/分子式/组成断言；建出的实体 kind="material"、
+# composition_status="unknown"，提及 extractor="generic_material"。工艺/性能
+# 词（防腐/盐雾/颜料/树脂…）不在此表，避免把泛词当实体。
+_GENERIC_MATERIAL_TERMS: tuple[str, ...] = (
+    "硅烷偶联剂",
+    "环氧树脂",
+    "丙烯酸树脂",
+    "醇酸树脂",
+    "聚酯树脂",
+    "聚氨酯",
+    "丙烯酸",
+    "硅烷",
+    "铬酸盐",
+    "磷酸盐",
+    "钼酸盐",
+    "聚酰胺",
+    "固化剂",
+    "交联剂",
+)
+
+
+def _generic_material_entity_id(term: str) -> str:
+    return f"chem:material:{term}"
+
+
 def link_source(
     source_id: str,
     *,
@@ -142,6 +171,8 @@ def rebuild_relations(
     Top-5′ #4: 按需补齐路径默认 ``force=True``，**不**要求
     ``kg_relation_extract_enabled``（该旗标只闸 *入库同步* 路径）。
     ``limit`` 限制处理源数量（API 成本帽）；None = 不切帽。
+    KB-01 例外：某 chunk 提及不足 2 个时，关系抽取前会就地补通用中文
+    材料类名提及（否则修复前链接的旧 chunk 永远产不出关系边）。
     """
     settings = settings or get_settings()
     if not settings.kg_enabled:
@@ -301,6 +332,7 @@ def _link_chunk(session: Session, chunk, source_id: str, settings: Settings) -> 
         )
 
     _link_catalog_in_text(session, chunk, source_id, touched, store)
+    _link_generic_material_terms(session, chunk, source_id, touched, store)
     mention_count = (
         session.query(KGMention)
         .filter(KGMention.chunk_id == chunk.id)
@@ -320,13 +352,24 @@ def _extract_relations_for_chunk(
 ) -> int:
     from .relation_extractor import extract_relations_from_chunk
 
+    store = get_entity_store()
     mentions = (
         session.query(KGMention)
         .filter(KGMention.chunk_id == chunk.id, KGMention.source_id == source_id)
         .all()
     )
     if len(mentions) < 2:
-        return 0
+        # KB-01：提及不足时先就地补提及再判 —— 该 chunk 若在修复前已链接
+        # （如 rebuild_relations 重跑旧提及），通用类名提及缺失会让关系
+        # 抽取永无原料；补完仍不足 2 个才放弃。
+        _link_generic_material_terms(session, chunk, source_id, set(), store)
+        mentions = (
+            session.query(KGMention)
+            .filter(KGMention.chunk_id == chunk.id, KGMention.source_id == source_id)
+            .all()
+        )
+        if len(mentions) < 2:
+            return 0
     entities: dict[str, KGEntity] = {}
     for mention in mentions:
         ent = session.get(KGEntity, mention.entity_id)
@@ -341,7 +384,6 @@ def _extract_relations_for_chunk(
         settings=settings,
         force=force,
     )
-    store = get_entity_store()
     saved = 0
     for rel in extracted:
         if rel.confidence < settings.kg_relation_min_confidence:
@@ -403,6 +445,64 @@ def _link_catalog_in_text(session: Session, chunk, source_id: str, touched: set[
             extractor="catalog",
         )
         touched.add(eid)
+
+
+def _link_generic_material_terms(
+    session: Session, chunk, source_id: str, touched: set[str], store
+) -> None:
+    """KB-01：通用中文材料类名提及。
+
+    最长优先、非重叠匹配；类名若落在目录已命中的具体物质中文名/英文名
+    跨度内（如“双酚A型环氧树脂”里的“环氧树脂”），不再另建类实体，
+    避免同一跨度产生双提及。
+    """
+    text = chunk.text or ""
+    if not text:
+        return
+    lower = text.lower()
+    covered: list[tuple[int, int]] = []
+    for name, spec in RAW_MATERIALS.items():
+        for surface in (name, spec.get("zh_name") or ""):
+            if not surface:
+                continue
+            needle = surface.lower()
+            start = 0
+            while True:
+                idx = lower.find(needle, start)
+                if idx < 0:
+                    break
+                covered.append((idx, idx + len(surface)))
+                start = idx + len(surface)
+    matched: list[tuple[int, int]] = []
+    for term in sorted(_GENERIC_MATERIAL_TERMS, key=len, reverse=True):
+        start = 0
+        while True:
+            idx = text.find(term, start)
+            if idx < 0:
+                break
+            span = (idx, idx + len(term))
+            start = idx + len(term)
+            if any(span[0] < c[1] and c[0] < span[1] for c in covered + matched):
+                continue
+            matched.append(span)
+            eid = _generic_material_entity_id(term)
+            store.upsert_entity(
+                session,
+                id=eid,
+                kind="material",
+                canonical_name=term,
+                zh_name=term,
+                composition_status="unknown",
+            )
+            store.add_mention(
+                session,
+                entity_id=eid,
+                source_id=source_id,
+                chunk_id=chunk.id,
+                surface_form=term,
+                extractor="generic_material",
+            )
+            touched.add(eid)
 
 
 def _maybe_catalog_alias_link(

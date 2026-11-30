@@ -288,7 +288,11 @@ def extract_relations_from_chunk(
     settings = settings or get_settings()
     if not force and not settings.kg_relation_extract_enabled:
         return []
-    if len(mentions) < 2:
+    # KB-01：提及不足时不再直接返空 —— 规则仍按句跑，逐条匹配解析；
+    # 两端都解析不到实体时自然无产出（0 提及且无 entities 时仍返回 []），
+    # 1 提及且另一端在 entities 里可解析时也可产出关系；调用方须保证
+    # 被引实体已入库（entity_linker 在提及 <2 时先就地补通用类名提及）。
+    if not mentions and not entities:
         return []
 
     found: list[ExtractedRelation] = []
