@@ -83,8 +83,8 @@ def _citation_date_notices(answer: str) -> list[dict]:
 
     扫描最终答案正文里的脚注定义，对带日期语境的未来年份（如 LLM 编造
     的"2028 年发表"）各发一条 notice；无问题返回 []。fail-open：任何
-    异常都返回 []，不阻断问答。同步 run_chat 与流式三条收尾（经
-    _stream_done_payload 与两处整包 inline done）共用。
+    异常都返回 []，不阻断问答。同步 run_chat 与全部流式收尾（经
+    _stream_done_payload）共用。
     """
     try:
         from ..services.citation_date_guard import future_dated_citation_notices
@@ -1611,20 +1611,28 @@ def _stream_done_payload(
     reviewer_fix=None,
     citation_binding=None,
     tools_used=None,
+    # QA-27：三处内联 done（paperqa / 结构化 / 图表）已迁移至此。
+    # rag_backend 默认 active_rag_backend()；paperqa 路径显式传 "paperqa"。
+    rag_backend=None,
+    # structured / chart_vlm 仅提供方才含键（与 tools_used 同例），其余
+    # 路径的 done 不含该键。
+    structured=None,
+    chart_vlm=None,
 ) -> dict:
-    """QA-02：三条流式收尾（化学工具失败 / 化学工具成功 / 主 token 流）
-    共用的 done 负载构造器，防再次漂移。
+    """QA-02/QA-27：全部流式收尾共用的 done 负载构造器，防再次漂移。
 
-    字段与主 token 流对齐：doi_results / citation_expand /
-    evidence_provenance / evidence_reviewer / reviewer_fix /
-    citation_binding / mode + 退化 notices + 门 notices + reviewer notices。
-    tools_used 仅化学工具路径传（主 token 流不含该键）。
+    覆盖化学工具失败 / 化学工具成功 / 主 token 流 / paperqa 整包 /
+    结构化整包 / 图表六条收尾。字段与主 token 流对齐：doi_results /
+    citation_expand / evidence_provenance / evidence_reviewer /
+    reviewer_fix / citation_binding / mode + 退化 notices + 门 notices +
+    reviewer notices。tools_used 仅化学工具路径传（主 token 流不含该键）；
+    structured 仅结构化路径传；chart_vlm 仅图表路径传。
     """
     payload: dict = {
         "type": "done",
         "answer": answer,
         "citations": citations,
-        "rag_backend": active_rag_backend(),
+        "rag_backend": rag_backend if rag_backend is not None else active_rag_backend(),
         "kb_chunks_used": kb_used,
         "data_sources": plan.get("data_sources"),
         "entity_resolution": plan["entity_resolution"],
@@ -1652,6 +1660,10 @@ def _stream_done_payload(
     }
     if tools_used is not None:
         payload["tools_used"] = tools_used
+    if structured is not None:
+        payload["structured"] = structured
+    if chart_vlm is not None:
+        payload["chart_vlm"] = chart_vlm
     return payload
 
 
@@ -1750,21 +1762,21 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             chart_hit = True
                             yield _sse({"type": "phase", "phase": "chart_vlm"})
                             yield _sse({"type": "token", "delta": _chart.answer})
+                            # QA-27：图表 done 也走共用构造器（QA-12 的门控缺失
+                            # 不在本项范围，本处只统一 done 构造）。
                             yield _sse(
-                                {
-                                    "type": "done",
-                                    "answer": _chart.answer,
-                                    # P2-3: chart 路径显式 notices 字段（前端防御性处理）
-                                    "citations": [],
-                                    "chart_vlm": {
+                                _stream_done_payload(
+                                    answer=_chart.answer,
+                                    citations=[],
+                                    kb_used=kb_used,
+                                    plan=plan,
+                                    req=req,
+                                    chart_vlm={
                                         "pages_used": _chart.pages_used,
                                         "image_tokens": _chart.image_tokens,
                                         "model": _chart.model,
                                     },
-                                    "kb_chunks_used": kb_used,
-                                    "data_sources": plan.get("data_sources"),
-                                    "clarification": plan["clarification"],
-                                }
+                                )
                             )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("chat/stream chart vlm hook skipped: %s", exc)
@@ -1843,34 +1855,27 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                         )
                     except Exception:  # noqa: BLE001
                         pass
+                    # QA-27：paperqa done 走共用构造器（与主 token 流同字段）。
                     yield _sse(
-                        {
-                            "type": "done",
-                            "answer": answer,
-                            "citations": [sanitize_evidence(c) for c in citations],
-                            "rag_backend": "paperqa",
-                            "kb_chunks_used": kb_used,
-                            "data_sources": plan.get("data_sources"),
-                            "entity_resolution": plan["entity_resolution"],
-                            "kg_retrieval_stats": plan["kg_stats"],
-                            "clarification": plan["clarification"],
-                            "rewritten_query": plan["rewritten_query"],
-                            "sourced_claims": claims,
-                            "sources_audit": sources_audit,
-                            "mode": req.mode,
-                            "doi_results": doi_results,
-                            "citation_expand": citation_expand,
-                            "evidence_provenance": evidence_provenance,
-                            "evidence_reviewer": reviewer,
-                            "reviewer_fix": reviewer_fix,
-                            "citation_binding": citation_binding,
-                            # P1-j: 补 degradation notices（与其他路径对齐）
-                            # QA-06：citation_date guard 收尾（提示级）。
-                            "notices": list(_retrieval_degradation_notices(kb_used, req) or [])
-                            + list(gate_notices or [])
-                            + _reviewer_notices(reviewer)
-                            + _citation_date_notices(answer) or None,
-                        }
+                        _stream_done_payload(
+                            answer=answer,
+                            citations=[sanitize_evidence(c) for c in citations],
+                            # paperqa 答案确实由 PaperQA 产出，rag_backend 保留
+                            # "paperqa"，不随共享构造器的默认值改写。
+                            rag_backend="paperqa",
+                            kb_used=kb_used,
+                            plan=plan,
+                            req=req,
+                            claims=claims,
+                            sources_audit=sources_audit,
+                            gate_notices=gate_notices,
+                            doi_results=doi_results,
+                            citation_expand=citation_expand,
+                            evidence_provenance=evidence_provenance,
+                            reviewer=reviewer,
+                            reviewer_fix=reviewer_fix,
+                            citation_binding=citation_binding,
+                        )
                     )
                     return
         except Exception as exc:  # noqa: BLE001
@@ -1903,6 +1908,39 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                     answer = _ensure_answer(structured.summary)
                     # P1-11: citations 取压缩后列表，与 LLM 所见 [n] 同序。
                     citations = eff_sources[: min(8, len(eff_sources))]
+                    # QA-01：与同步路径同条件、同顺序做 DOI 后处理 + 引用绑定
+                    # （fail-closed scrub）—— 此前本分支全程跳过，幻觉 [^n]
+                    # 可随 summary 直达用户。同步路径见 run_chat 的
+                    # use_evidence 门内 postprocess → _bind_citations。
+                    doi_results = None
+                    citation_expand = None
+                    citation_binding = None
+                    from ..services.evidence_synthesis import (
+                        evidence_mode_active,
+                        postprocess_evidence_answer,
+                    )
+
+                    if (
+                        evidence_mode_active(req.mode, settings)
+                        or req.selected_skills
+                        or req.selected_mcp_servers
+                    ):
+                        try:
+                            answer, emeta = postprocess_evidence_answer(
+                                answer, settings=settings
+                            )
+                            doi_results = emeta.get("doi_results")
+                            citation_expand = emeta.get("citation_expand") or None
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "chat/stream structured doi postprocess: %s", exc
+                            )
+                        # _bind_citations 本身永不抛错；DOI 后处理失败也不跳过绑定。
+                        answer, citation_binding = _bind_citations(answer, citations)
+                        # done 同时发出 answer 与 structured：summary 不同步，
+                        # 幻觉标记仍会经 structured 对象直达用户（同步路径此处
+                        # 不同步 summary 是同类瑕疵，不在本项范围）。
+                        structured = structured.model_copy(update={"summary": answer})
                     # P1-4: 整包 structured 同样走 claims/gates —— 与同步路径同口径，
                     # 否则数值门/冲突节弃权等全部静默缺席。
                     _claims: list = []
@@ -2022,6 +2060,15 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                                     pass
                         except Exception as exc:  # noqa: BLE001 - fail-open
                             logger.warning("chat/stream structured fix-loop: %s", exc)
+                    # 1-1：repair 重生成的答案可能带新的越界 [^n]；review 已结束，
+                    # 最终答案再 scrub 一次（与同步路径 / _finalize_evidence_fields
+                    # 同款），并同步 structured.summary。
+                    if reviewer_fix is not None:
+                        answer, _rebound = _bind_citations(answer, citations)
+                        if _rebound is not None:
+                            citation_binding = _rebound
+                        if structured is not None:
+                            structured = structured.model_copy(update={"summary": answer})
                     # QA-01：warning-only 写影子 ReviewRun（不进 fix-loop）。
                     if (
                         evidence_reviewer
@@ -2047,7 +2094,6 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                                 }
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("stream structured shadow run skipped: %s", exc)
-                    _degr_notices = _retrieval_degradation_notices(kb_used, req) or []
                     # v21-fix: fix-loop 可能修改答案，重算 claims/audit（与同步路径对齐）。
                     # v22-fix: 用答案文本比较触发（"repaired" 键不存在，v21-5 死代码）。
                     if reviewer_fix and answer != _answer_before:
@@ -2061,30 +2107,39 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             )
                         except Exception:  # noqa: BLE001
                             pass
+                    # QA-01/QA-27：done 走共用构造器（与 paperqa / 主 token 流
+                    # 同字段），补齐此前缺失的 mode / doi_results /
+                    # citation_expand / citation_binding / evidence_provenance /
+                    # entity_resolution / kg_retrieval_stats。
+                    evidence_provenance = None
+                    try:
+                        from ..services.scholar_helpers import build_evidence_provenance
+
+                        evidence_provenance = build_evidence_provenance(
+                            doi_results=doi_results,
+                            sourced_claims=_claims,
+                            enabled=settings.evidence_provenance_enabled,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                     yield _sse(
-                        {
-                            "type": "done",
-                            "answer": answer,
-                            "citations": [sanitize_evidence(c) for c in citations],
-                            "rag_backend": active_rag_backend(),
-                            "kb_chunks_used": kb_used,
-                            "data_sources": plan.get("data_sources"),
-                            "structured": structured,
-                            "clarification": plan["clarification"],
-                            "rewritten_query": plan["rewritten_query"],
-                            # 风险5：reviewer 结果透出（与 paperqa 整包路径同字段）。
-                            "evidence_reviewer": evidence_reviewer,
-                            # v16 P2-1: fix-loop 结果透出。
-                            "reviewer_fix": reviewer_fix,
-                            # v7 问答-4: claims/audit 进 SSE（与 paperqa 整包路径同字段），
-                            # 否则前端无法展示。
-                            "sourced_claims": _claims,
-                            "sources_audit": _audit,
-                            # B-1: BM25-only 退化提示位 + P1-4 门 notices 合并。
-                            # v16 P3-11: reviewer fail-open 提示位。
-                            # QA-06：citation_date guard 收尾（提示级）。
-                            "notices": list(_degr_notices) + list(gate_notices or []) + _reviewer_notices(evidence_reviewer) + _citation_date_notices(answer) or None,
-                        }
+                        _stream_done_payload(
+                            answer=answer,
+                            citations=[sanitize_evidence(c) for c in citations],
+                            kb_used=kb_used,
+                            plan=plan,
+                            req=req,
+                            claims=_claims,
+                            sources_audit=_audit,
+                            gate_notices=gate_notices,
+                            doi_results=doi_results,
+                            citation_expand=citation_expand,
+                            evidence_provenance=evidence_provenance,
+                            reviewer=evidence_reviewer,
+                            reviewer_fix=reviewer_fix,
+                            citation_binding=citation_binding,
+                            structured=structured,
+                        )
                     )
                     return
 
