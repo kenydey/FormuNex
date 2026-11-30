@@ -77,7 +77,7 @@ _TOPIC_BLOCK = [
     "刀具", "准晶",
     "magnetic", "magnetoresist", "superconduct", "battery",
     "photovoltaic", "perovskite", "semiconductor", "astronom", "interstellar",
-    "gravitat", "nuclear", "fusion", "quasicrystal", "biomedical", "implant",
+    "gravitat", "nuclear", "quasicrystal", "biomedical", "implant",
     "biodegrad", "dental", "dislocation", "hardening", "tensile", "creep",
     "fatigue", "high-entropy", "nanolamellar", "electrolyzer", "hydride",
     "heusler", "quasar", "hydrogen storage", "cutting",
@@ -86,7 +86,10 @@ _TOPIC_BLOCK = [
 # P1-5 (2026-11-26 review): "electrode" 由子串表移入此处 —— 子串匹配会把
 # 电沉积核心词 electrodeposit(ion/ed) 一并命中, 系统性误拦电沉积文献。
 # "doping" 只留在此表(子串表里的重复项已删, 避免一次命中计两次)。
-_TOPIC_BLOCK_WORD = ["hall", "doping", "electrode"]
+# KB-02 (2026-11-30 review): "fusion" 由子串表移入此处 —— 子串匹配把
+# 涂层/腐蚀核心词 diffusion(扩散)当 fusion 误拦, 系统性拒收扩散文献；
+# 词边界版仍拦住 "nuclear fusion"/"fusion welding" 等真 fusion 词。
+_TOPIC_BLOCK_WORD = ["hall", "doping", "electrode", "fusion"]
 
 
 def _topic_anchor(project_id: str | None = None, query: str | None = None) -> tuple[set[str], set[str]] | None:

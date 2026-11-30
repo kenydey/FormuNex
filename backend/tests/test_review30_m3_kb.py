@@ -69,6 +69,39 @@ def _index(src, text: str, name: str) -> str:
     return sid
 
 
+# ── KB-02 ──────────────────────────────────────────────────────────────────
+
+
+def test_kb02_diffusion_not_blocked_as_fusion():
+    """diffusion(扩散)不再被 fusion 子串误拦；中英混合句同样放行。"""
+    from app.services.kb_ingest import _topic_hits, topic_gate
+
+    assert _topic_hits("the diffusion of zinc ions in the coating layer") == (1, 1, 0)
+    assert topic_gate(
+        "The diffusion of zinc ions in the coating layer was studied",
+        kind="literature",
+    ) is True
+    assert topic_gate(
+        "研究锌离子在涂层中的扩散行为，diffusion of zinc ions",
+        kind="literature",
+    ) is True
+
+
+def test_kb02_real_fusion_still_blocked():
+    """真 fusion 词仍被拦：nuclear fusion / fusion welding（高判别词 <2）。"""
+    from app.services.kb_ingest import topic_gate
+
+    assert topic_gate("nuclear fusion reactor coating study", kind="literature") is False
+    assert topic_gate("fusion welding of coating steel", kind="literature") is False
+
+
+def test_kb02_confusion_not_blocked():
+    """confusion 含 fusion 子串但不是 fusion 词，不应误拦。"""
+    from app.services.kb_ingest import topic_gate
+
+    assert topic_gate("confusion about coating performance", kind="literature") is True
+
+
 # ── KB-01 ──────────────────────────────────────────────────────────────────
 
 
