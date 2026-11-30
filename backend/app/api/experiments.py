@@ -863,6 +863,7 @@ def get_experiment_attachments(
              response_model=AttachmentResponse)
 async def upload_experiment_attachment(
     experiment_id: int,
+    request: Request,
     file: UploadFile = File(...),
     kind: str = Query(default="qc_report"),
     note: str = Query(default=""),
@@ -874,6 +875,12 @@ async def upload_experiment_attachment(
     ``ExperimentAttachment`` row keeps the reference.
     """
     from ..db.measurement_store import get_measurement_store
+
+    # B-08: same lab.execute/lab.review check as the list endpoint, run
+    # before any file bytes are read or stored. Unknown experiments guard
+    # on the global scope (project None), as the workbench list does.
+    row = _experiment_row(experiment_id)
+    _require_lab_attachment_access(request, (row.project_id or None) if row is not None else None)
 
     filename = file.filename or "upload"
 
@@ -1283,6 +1290,7 @@ async def delete_workbench_row_attachment(
     campaign_id: int,
     row_id: int,
     attachment_id: str,
+    request: Request,
 ) -> dict:
     """P4: unbind an attachment from the row (local row deleted)."""
     from ..db.measurement_store import get_measurement_store
@@ -1290,6 +1298,9 @@ async def delete_workbench_row_attachment(
     experiment_id = await _resolve_workbench_experiment_id(campaign_id, row_id)
     if experiment_id is None:
         raise HTTPException(status_code=404, detail="该行无实验记录")
+    # B-08: same lab.execute/lab.review check as the download endpoint.
+    row = _experiment_row(experiment_id)
+    _require_lab_attachment_access(request, (row.project_id or None) if row is not None else None)
     store = get_measurement_store()
     attachments = store.attachments_for(experiment_id)
     if not any(str(a.id) == attachment_id for a in attachments):
@@ -1311,6 +1322,7 @@ async def delete_workbench_row_attachment(
 async def upload_workbench_row_attachment(
     campaign_id: int,
     row_id: int,
+    request: Request,
     file: UploadFile = File(...),
     kind: str = Query(default="qc_report"),
     note: str = Query(default=""),
@@ -1327,6 +1339,9 @@ async def upload_workbench_row_attachment(
             detail="该实验行尚未回灌为训练数据——请先保存台账（Completed 且有实测值）",
         )
     from ..db.measurement_store import get_measurement_store
+    # B-08: same lab.execute/lab.review check as the workbench list/download.
+    row = _experiment_row(experiment_id)
+    _require_lab_attachment_access(request, (row.project_id or None) if row is not None else None)
 
     filename = file.filename or "upload"
     content = await read_upload_capped(file, filename)
