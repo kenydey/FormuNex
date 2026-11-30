@@ -274,6 +274,17 @@ def amend(session: Session, measurement_id: str, *, value: float | None = None, 
     hash_chain.append(session, actor=user_id, action="lab.measurement.amend", entity_type="measurement",
                       entity_id=m.id, detail={"changes": changes, "reason": reason, "was_reviewed": was_reviewed})
     sync_mirror(session, m.experiment_id)
+    # B-03: amending a reviewed value sends it back to review; a done task
+    # whose requested value just went unreviewed must roll back with it —
+    # otherwise the ledger claims "done" while the data is unreviewed and
+    # the mirror is empty. Unrequested extra metrics do not move the task.
+    task = session.get(LabTaskRow, m.lab_task_id) if m.lab_task_id else None
+    if task is not None and was_reviewed and task.status == "done":
+        requested = {r["metric"] for r in task.requested_metrics or []}
+        if m.metric in requested:
+            task.status = "pending_review"
+            task.updated_at = utcnow()
+            task_svc.refresh_status(session, task)
     return m
 
 
