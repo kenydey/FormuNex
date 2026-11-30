@@ -102,6 +102,40 @@ def test_kb02_confusion_not_blocked():
     assert topic_gate("confusion about coating performance", kind="literature") is True
 
 
+# ── KB-03 ──────────────────────────────────────────────────────────────────
+
+
+def test_kb03_cap_after_gate_keeps_tail_good_chunks(monkeypatch):
+    """上限截断发生在质量门与去重之后：3 垃圾 + 3 好、cap=5 时 3 个好 chunk
+    全保留，且不产生截断计数/警告（门后总量 3 < 上限 5）。旧顺序只剩 2 行。"""
+    from app.services.kb_retrieval_gate import gate_ingest_rows
+
+    monkeypatch.setenv("FORMUNEX_KB_MAX_CHUNKS_PER_SOURCE", "5")
+    get_settings.cache_clear()
+    kb_index.reset_chunk_cap_truncation_stats()
+
+    garbage = "#" * 60 + "!" * 10 + "?" * 10
+    good = [
+        "第0段：环氧树脂防腐底漆的耐盐雾性能与磷酸锌含量密切相关，附着力划格法零级，"
+        "固化剂异佛尔酮二胺用量二十四份，喷涂固化后测试。",
+        "第1段：硅烷偶联剂改性环氧树脂涂层对镁合金防腐蚀性能显著提升，铬酸盐颜料"
+        "逐步被磷酸锌替代，盐雾试验超过七百二十小时。",
+        "第2段：聚酰胺固化剂与环氧树脂配比影响涂层交联密度，锌含量增加耐腐蚀性提高，"
+        "附着力与耐水性能均达到技术要求。",
+    ]
+    sections = [f"# 垃圾{i}节\n\n{garbage}\n" for i in range(3)]
+    sections += [f"# 第{i}节\n\n{good[i]}\n" for i in range(3)]
+    rows = kb_index.prepare_chunk_rows(
+        "\n".join(sections), "src-kb03", embed=False, gate_fn=gate_ingest_rows
+    )
+
+    assert rows is not None
+    assert len(rows) == 3, "门后 3 个好 chunk 应全部保留"
+    assert all("环氧树脂" in r["text"] for r in rows)
+    assert kb_index.chunk_cap_truncation_stats()["truncated_chunks"] == 0
+    assert kb_index.last_chunk_cap_warning() is None
+
+
 # ── KB-01 ──────────────────────────────────────────────────────────────────
 
 

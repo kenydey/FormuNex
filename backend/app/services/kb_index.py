@@ -622,52 +622,11 @@ def prepare_chunk_rows(
             if len(c.text.strip()) > 30
             or (is_formula_text(c.text, c.block_type) and len(c.text.strip()) >= formula_floor)
         ]
-        # B1（2026-11-26 全面审查）：超长文档截断不再只记一条 warning。
-        # ① 计数：进程内累计（并入 /api/kb/stats quality_gate_drops）；
-        # ② 审计：写一行 kb_ingest_audit（action=skip 为该表既有词汇，
-        #    指被丢弃的 chunk 部分）；③ 响应 warnings：详情存 contextvar，
-        #    供 ingest 响应读取（last_chunk_cap_warning）。三步全部 fail-open，
-        #    任一步失败都不影响 chunk 写入。
-        _cap = int(settings.kb_max_chunks_per_source or 0)
-        if _cap > 0 and len(chunks) > _cap:
-            _truncated = len(chunks) - _cap
-            _before = len(chunks)
-            logger.warning(
-                "kb index_source: %s chunk 数 %d 超上限 %d，截断尾部 %d 个",
-                source_id, _before, _cap, _truncated,
-            )
-            with _CHUNK_CAP_LOCK:
-                _CHUNK_CAP_COUNTS["truncated_chunks"] += _truncated
-                _CHUNK_CAP_COUNTS["truncated_sources"] += 1
-            _LAST_CHUNK_CAP_WARNING.set(
-                {
-                    "code": "chunk_cap_truncated",
-                    "source_id": source_id,
-                    "chunks_before_cap": _before,
-                    "cap": _cap,
-                    "truncated_chunks": _truncated,
-                    "message": (
-                        f"文档共 {_before} 个 chunk，超过每源上限 {_cap}，"
-                        f"已截断尾部 {_truncated} 个 chunk（尾部内容不可检索）"
-                    ),
-                }
-            )
-            try:
-                from .kb_ingest_audit import record_ingest_audit
-
-                record_ingest_audit(
-                    project_id=None,
-                    domain=None,
-                    query=None,
-                    evidence_id=None,
-                    source=source_id,
-                    action="skip",
-                    reason=f"chunk_cap_truncated:{_truncated}/{_before}@cap{_cap}",
-                    domain_match=None,
-                )
-            except Exception:
-                logger.debug("kb chunk-cap audit write skipped", exc_info=True)
-            chunks = chunks[:_cap]
+        # KB-03（2026-11-30 全面审查）：上限截断不再在此处做 —— 原顺序先
+        # 在原始 chunk 列表上截断、再过质量门与去重，门扔掉的垃圾 chunk
+        # 占着上限名额，尾部好 chunk 被永久丢弃。截断改到本函数 L2 去重
+        # 之后，按保留行数截断；B1 的计数/审计/warning 三件套随截断块
+        # 一并后移，口径不变。
         if not chunks:
             return None
 
@@ -822,6 +781,56 @@ def prepare_chunk_rows(
 
     # v16 P3-17: L1 已在 embedding 前做过，此处仅做 L2。
     rows = dedupe_chunk_rows(rows, source_id, session, skip_l1=True)
+    # KB-03（2026-11-30 全面审查）：上限截断放在 gate + L1/L2 去重之后，
+    # 按保留行数截断 —— 门与去重扔掉的行不占上限名额，尾部好 chunk 不再
+    # 因前面的垃圾 chunk 而被提前砍掉。上限值仍为 kb_max_chunks_per_source
+    #（默认 2000 暂定值），此处只改顺序、不改数字。
+    # B1（2026-11-26 全面审查）：超长文档截断不再只记一条 warning。
+    # ① 计数：进程内累计（并入 /api/kb/stats quality_gate_drops）；
+    # ② 审计：写一行 kb_ingest_audit（action=skip 为该表既有词汇，
+    #    指被丢弃的 chunk 部分）；③ 响应 warnings：详情存 contextvar，
+    #    供 ingest 响应读取（last_chunk_cap_warning）。三步全部 fail-open，
+    #    任一步失败都不影响 chunk 写入。
+    _cap = int(settings.kb_max_chunks_per_source or 0)
+    if _cap > 0 and len(rows) > _cap:
+        _truncated = len(rows) - _cap
+        _before = len(rows)
+        logger.warning(
+            "kb index_source: %s chunk 数 %d 超上限 %d，截断尾部 %d 个",
+            source_id, _before, _cap, _truncated,
+        )
+        with _CHUNK_CAP_LOCK:
+            _CHUNK_CAP_COUNTS["truncated_chunks"] += _truncated
+            _CHUNK_CAP_COUNTS["truncated_sources"] += 1
+        _LAST_CHUNK_CAP_WARNING.set(
+            {
+                "code": "chunk_cap_truncated",
+                "source_id": source_id,
+                "chunks_before_cap": _before,
+                "cap": _cap,
+                "truncated_chunks": _truncated,
+                "message": (
+                    f"文档共 {_before} 个 chunk，超过每源上限 {_cap}，"
+                    f"已截断尾部 {_truncated} 个 chunk（尾部内容不可检索）"
+                ),
+            }
+        )
+        try:
+            from .kb_ingest_audit import record_ingest_audit
+
+            record_ingest_audit(
+                project_id=None,
+                domain=None,
+                query=None,
+                evidence_id=None,
+                source=source_id,
+                action="skip",
+                reason=f"chunk_cap_truncated:{_truncated}/{_before}@cap{_cap}",
+                domain_match=None,
+            )
+        except Exception:
+            logger.debug("kb chunk-cap audit write skipped", exc_info=True)
+        rows = rows[:_cap]
     # v16 P2-7: 覆盖率 bump 不在此处 —— 移到 index_source 的 DB 写成功之后，
     # 否则写失败会导致计数虚增。dedupe 后的 rows 由调用方负责 bump。
     # 元数据丰富化：自动标签（fail-open）
