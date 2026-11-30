@@ -379,12 +379,17 @@ class LocalCampaignStore(_CampaignMetaMixin, CampaignStoreInterface):
             ref = ref_by_id.get(row_id)
             if ref is None:
                 continue
-            ref["actual_params"] = payload.get("actual_params") or {}
-            raw_meas = payload.get("measurements") or {}
-            try:
-                ref["measurements"] = validate_measurements(raw_meas, objectives, strict=True)
-            except ValueError:
-                ref["measurements"] = validate_measurements(raw_meas, objectives)
+            # B-01: a partial sync must not wipe stored values. "Key absent"
+            # means "not provided" (keep the stored value); only an
+            # explicitly present key (even an empty one) overwrites.
+            if "actual_params" in payload:
+                ref["actual_params"] = payload.get("actual_params") or {}
+            if "measurements" in payload:
+                raw_meas = payload.get("measurements") or {}
+                try:
+                    ref["measurements"] = validate_measurements(raw_meas, objectives, strict=True)
+                except ValueError:
+                    ref["measurements"] = validate_measurements(raw_meas, objectives)
             status = payload.get("status") or ref.get("status") or "Pending"
             if row_has_required_measurements(ref["measurements"], objectives):
                 status = "Completed"

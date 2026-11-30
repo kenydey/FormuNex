@@ -604,7 +604,10 @@ async def sync_workbench(
     before_rows = await store.list_rows(payload.campaign_id)
     updated, rows = await store.batch_sync(
         payload.campaign_id,
-        [row.model_dump() for row in payload.rows],
+        # B-01: only fields the client actually sent may overwrite stored
+        # values; GridRowUpdate defaults (actual_params={}, note=None,
+        # tags=[], status="Pending") must not masquerade as explicit clears.
+        [row.model_dump(exclude_unset=True) for row in payload.rows],
     )
     await run_in_threadpool(
         _record_native_row_versions,
