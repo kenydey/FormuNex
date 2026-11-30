@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import datetime
 import io
+import threading
 
 import pytest
 from app.services import parsing, table_contract
 
 openpyxl = pytest.importorskip("openpyxl")
+from openpyxl.styles import Font  # noqa: E402
 
 
 def _book(fill) -> bytes:
@@ -184,3 +186,74 @@ def test_without_openpyxl_the_tier_steps_aside(monkeypatch):
     content = _book(_formulation)
     monkeypatch.setitem(sys.modules, "openpyxl", None)  # ``import openpyxl`` raises ImportError
     assert parsing._parse_xlsx_tables(content) is None
+
+
+def _parse_bounded(content: bytes, timeout: float = 20.0) -> str | None:
+    """Run _parse_xlsx_tables in a daemon thread so a B-01 regression fails
+    (after `timeout`) instead of hanging the suite."""
+    outcome: list = []
+
+    def run():
+        outcome.append(parsing._parse_xlsx_tables(content))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+    assert not worker.is_alive(), "xlsx parse hung (B-01: unbounded scan)"
+    return outcome[0] if outcome else None
+
+
+def test_a_far_formatted_cell_does_not_hang_the_parse():
+    """B-01: a bold-only cell at XFD1048576 used to hang _xlsx_real_dims —
+    unbounded iter_rows over the 17B declared rectangle. The real data is
+    small, so it must still parse."""
+
+    def fill(workbook):
+        sheet = workbook.active
+        sheet.append(["a", "b"])
+        sheet.append(["1", "2"])
+        sheet["XFD1048576"].font = Font(bold=True)
+
+    text = _parse_bounded(_book(fill))
+    assert text is not None
+    assert "| a | b |" in text.splitlines() and "| 1 | 2 |" in text.splitlines()
+
+
+def test_a_sheet_whose_real_data_exceeds_the_cap_is_skipped_with_a_note(monkeypatch):
+    """B-01: _xlsx_real_dims returns None once the real boundary product
+    exceeds the cap; the sheet is skipped with a note, the rest still parses."""
+
+    def fill(workbook):
+        big = workbook.active
+        big.title = "大表"
+        big.append(["a", "b", "c", "d"])
+        big.append(["1", "2", "3", "4"])
+        big.append(["5", "6", "7", "8"])  # real dims 3x4 = 12 > cap 10
+        small = workbook.create_sheet("小表")
+        small.append(["x", "y"])
+        small.append(["1", "2"])
+
+    monkeypatch.setattr(parsing, "_XLSX_TABLES_MAX_CELLS_PER_SHEET", 10)
+    text = _parse(_book(fill))
+    assert "## 大表" in text and "已跳过" in text
+    assert "| x | y |" in text.splitlines() and "| 1 | 2 |" in text.splitlines()
+
+
+def test_a_far_valued_cell_is_treated_as_too_large_not_scanned():
+    """B-01: real data at XFD1048576 is genuinely over the cap — the sheet
+    is skipped with a note instead of being scanned to death, and the other
+    sheet still parses."""
+
+    def fill(workbook):
+        far = workbook.active
+        far.title = "远表"
+        far["A1"] = "near"
+        far["XFD1048576"] = "far"
+        small = workbook.create_sheet("小表")
+        small.append(["x", "y"])
+        small.append(["1", "2"])
+
+    text = _parse_bounded(_book(fill))
+    assert text is not None
+    assert "## 远表" in text and "已跳过" in text
+    assert "| x | y |" in text.splitlines() and "| 1 | 2 |" in text.splitlines()

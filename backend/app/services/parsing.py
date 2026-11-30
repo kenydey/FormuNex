@@ -686,23 +686,44 @@ _XLSX_TABLES_MAX_CELLS = 400_000
 _XLSX_TABLES_MAX_CELLS_PER_SHEET = 400_000
 
 
-def _xlsx_real_dims(sheet) -> tuple[int, int]:
+def _xlsx_real_dims(sheet) -> tuple[int, int] | None:
     """v3 P0 S-7: 真实数据边界 —— 不被远端格式化单元格撑大。
 
     max_row/max_column 会被格式化但无数据的单元格撑大（如 17B），
-    此处用 iter_rows 找实际有值的边界。
+    此处只看文件中实际存在的单元格。
+
+    B-01：此前用无界 ``iter_rows`` 找边界 —— openpyxl 的 ``iter_rows``
+    无上下界时默认扫到 max_row/max_column，而 ``cell()`` 会在首次访问时
+    把单元格创建进内存；一个 XFD1048576 的粗体格就能让守卫本身扫
+    1.7×10¹⁰ 格、挂死解析线程。现改为遍历工作表已存储的单元格
+    （``sheet._cells``，openpyxl 3.x 的单元格存储，无此属性时回退到
+    声明维度、由调用方按上限跳过，永不扫描）。扫描只访问已存储的格
+    （每格一次），其数量受此前 40MB 表 XML 上限钳住（每格至少十余字节
+    XML）；一旦运行中的真实边界乘积超过上限即停 —— 超限的表本来就
+    要跳过，无需扫完。
+
+    返回 None 表示“按过大处理、跳过此表”（扫描触顶）；(0, 0) 表示
+    表内无有值单元格。
     """
-    max_r, max_c = 0, 0
     try:
-        for row in sheet.iter_rows():
-            for cell in row:
-                if cell.value is not None and str(cell.value).strip():
-                    max_r = max(max_r, cell.row)
-                    max_c = max(max_c, cell.column)
+        cells = getattr(sheet, "_cells", None)
+        if cells is None:
+            # 无稀疏存储可用：不扫描，直接用声明维度，调用方按上限跳过。
+            return sheet.max_row or 0, sheet.max_column or 0
+        max_r, max_c = 0, 0
+        for cell in cells.values():
+            value = cell.value
+            if value is not None and str(value).strip():
+                if cell.row > max_r:
+                    max_r = cell.row
+                if cell.column > max_c:
+                    max_c = cell.column
+                if max_r * max_c > _XLSX_TABLES_MAX_CELLS_PER_SHEET:
+                    return None
+        return max_r, max_c
     except Exception:
-        # 失败时回退 max_row/max_column
+        # 失败时回退 max_row/max_column（调用方按上限跳过，不扫描）
         return sheet.max_row or 0, sheet.max_column or 0
-    return max_r, max_c
 
 
 def _xlsx_cell_text(value) -> str:
@@ -729,9 +750,19 @@ def _xlsx_cell_text(value) -> str:
     return " ".join(str(value).split())
 
 
-def _xlsx_grid(sheet) -> list[list[str]]:
-    """The sheet's cells as text, merged ranges filled with the value of their top-left cell."""
-    grid = [[_xlsx_cell_text(v) for v in row] for row in sheet.iter_rows(values_only=True)]
+def _xlsx_grid(sheet, max_row: int, max_col: int) -> list[list[str]]:
+    """The sheet's cells as text, merged ranges filled with the value of their top-left cell.
+
+    Only the rectangle up to (max_row, max_col) — the real data boundary from
+    ``_xlsx_real_dims`` — is read. B-01: the unbounded ``iter_rows`` here used
+    to rescan the whole declared sheet (up to 17B cells when a far formatted
+    cell inflates max_row/max_column), hanging even after the dims guard
+    passed. The caller guarantees max_row * max_col <=
+    ``_XLSX_TABLES_MAX_CELLS_PER_SHEET``.
+    """
+    if max_row <= 0 or max_col <= 0:
+        return []
+    grid = [[_xlsx_cell_text(v) for v in row] for row in sheet.iter_rows(min_row=1, max_row=max_row, min_col=1, max_col=max_col, values_only=True)]
     for merged in sheet.merged_cells.ranges:
         if merged.min_row > len(grid):
             continue
@@ -797,12 +828,24 @@ def _parse_xlsx_tables(content: bytes) -> str | None:
         # v3 P0 S-6: per-sheet 跳过 —— 此前一 sheet 超限则整个 workbook 返回 None，
         # 正常表一并丢失。现超限 sheet 跳过并 warning。
         # v3 P0 S-7: 真实数据边界 —— max_row/max_column 会被远端格式化单元格
-        # 撑大（如 17B cells），改用 iter_rows 实际有数据的边界。
+        # 撑大（如 17B cells），改用已存储单元格的稀疏扫描找实际有数据的边界
+        # （B-01：无界 iter_rows 本身就是挂死源）。
         parts: list[str] = []
         any_cell = False
         for sheet in workbook.worksheets:
-            # 真实边界：扫描实际有数据的行列
-            real_max_row, real_max_col = _xlsx_real_dims(sheet)
+            # 真实边界：扫描实际有数据的行列（B-01：稀疏扫描，永不扫
+            # 整个声明矩形）。返回 None 表示扫描触顶 —— 按过大处理。
+            real_dims = _xlsx_real_dims(sheet)
+            if real_dims is None:
+                logger.warning(
+                    "_parse_xlsx_tables: sheet %s 真实数据边界超限，跳过",
+                    sheet.title,
+                )
+                parts.append(
+                    f"## {sheet.title}\n> 注：此表过大（超 {_XLSX_TABLES_MAX_CELLS_PER_SHEET} 单元格上限），已跳过。"
+                )
+                continue
+            real_max_row, real_max_col = real_dims
             cells = real_max_row * real_max_col
             if cells > _XLSX_TABLES_MAX_CELLS_PER_SHEET:
                 logger.warning(
@@ -813,7 +856,10 @@ def _parse_xlsx_tables(content: bytes) -> str | None:
                 continue
             parts.append(f"## {sheet.title}")
             block: list[list[str]] = []
-            for row in [*_xlsx_grid(sheet), []]:  # the empty row closes the last block
+            for row in [
+                *_xlsx_grid(sheet, real_max_row, real_max_col),
+                [],
+            ]:  # the empty row closes the last block
                 if any(row):
                     block.append(row)
                 elif block:
