@@ -36,6 +36,17 @@ _NOS: dict[tuple[str, str | None, str], tuple[str, str, str]] = {
     ("9", None, "solid"): ("3077", "对环境有害的固态物质，未另作规定的",
                            "ENVIRONMENTALLY HAZARDOUS SUBSTANCE, SOLID, N.O.S."),
 }
+# Aerosols have a single generic entry in the GB 12268-2025 table shipped
+# with the repo (UN 1950, class 2, no packing group). The division follows
+# the GHS flammable-aerosol category the engine already derived (GB 30000.4):
+# categories 1 / 2 are flammable aerosols -> Division 2.1, category 3 and an
+# affirmatively non-flammable aerosol -> Division 2.2 (GB 6944 /
+# UN Model Regulations 2.2.2). When the engine could not determine
+# flammability (blocking aerosol_test_data_missing gap) there is no division
+# to derive, so no UN number — the release gate blocks the product instead.
+# No UN number is invented here: the number itself comes from the repo's
+# GB 12268 table; only the division is derived from the GHS category.
+_AEROSOL_ENTRY: tuple[str, str, str] = ("1950", "气雾剂", "AEROSOLS")
 # Paints and paint-related material have their own entries.
 _PAINT: dict[tuple[str, str | None], tuple[str, str, str]] = {
     ("3", None): ("1263", "涂料或涂料相关材料", "PAINT or PAINT RELATED MATERIAL"),
@@ -95,19 +106,51 @@ def _candidates(result: ClassificationResult, props: MixtureProperties) -> dict[
     return out
 
 
+def _aerosol_division(result: ClassificationResult) -> str | None:
+    """Division 2.1 / 2.2 for an aerosol product, from the GHS result only.
+
+    Categories 1 / 2 are flammable aerosols -> 2.1. Category 3, or an
+    aerosol the engine affirmatively found non-flammable (an ``aerosol``
+    trace entry with no outcome: no flammable components, or test data that
+    met no category), -> 2.2. Returns None when flammability was never
+    determined — the blocking-gap path appends a gap and no trace entry —
+    so the caller must not guess a division.
+    """
+    cats = [o.category for o in getattr(result, "hazards", []) or []
+            if o.hazard_class == "aerosol"]
+    if any(c in ("1", "2") for c in cats):
+        return "2.1"
+    if "3" in cats:
+        return "2.2"
+    if any(t.hazard_class == "aerosol" and t.outcome is None
+           for t in getattr(result, "trace", []) or []):
+        return "2.2"
+    return None
+
+
 def derive_transport(result: ClassificationResult, props: MixtureProperties, components: list[Component],
                      *, substance_entries: dict[str, dict] | None = None) -> dict[str, Any]:
     """Return a transport proposal; ``needs_review`` is always True."""
     # P1-C10: only solid/liquid have NOS entries below; gas, aerosol and
     # paste must not fall through to a liquid NOS entry.
     phys = {"solid": "solid", "liquid": "liquid"}.get(props.phys_state)
+    # BUG-2: aerosols get their own generic entry (UN 1950) below, driven
+    # by the GHS aerosol category. Gas and paste have no generic entry in
+    # the repo's GB 12268 data that fits them (gas NOS entries split on
+    # compressed vs liquefied, which the inputs do not record; a paste is
+    # neither a liquid nor a solid entry), so they still end without a UN
+    # number and the release gate blocks them.
+    aerosol_div = _aerosol_division(result) if props.phys_state == "aerosol" else None
     notes: list[str] = []
     env = any(o.hazard_class == "aquatic_acute" and o.category == "1" for o in result.hazards) or any(
         o.hazard_class == "aquatic_chronic" and o.category in ("1", "2") for o in result.hazards)
     cand = _candidates(result, props)
-    if not cand and not env:
+    if not cand and not env and aerosol_div is None:
+        notes = ["未考虑气体 / 爆炸物 / 氧化性等需试验确定的类别"]
+        if props.phys_state == "aerosol":
+            notes.append("气溶胶易燃性未确定（缺少燃烧热 / 点火距离 / 泡沫试验数据），未推导 UN 编号")
         return {"regulated": False, "needs_review": True, "basis": "无运输危险性（按 GB 30000 分类推导）",
-                "notes": ["未考虑气体 / 爆炸物 / 氧化性等需试验确定的类别"]}
+                "notes": notes}
 
     primary, pg, subsidiary = None, None, None
     if cand:
@@ -148,14 +191,43 @@ def derive_transport(result: ClassificationResult, props: MixtureProperties, com
             notes.append(f"品名表条目类别 {pick['transport_class']} 与分类推导的 {primary} 不一致，需人工确认")
     if entry is None and phys is not None and props.product_category == "paint" and (primary, subsidiary) in _PAINT:
         entry = _PAINT[(primary, subsidiary)]
+    if entry is None and aerosol_div is not None:
+        # Generic aerosol entry (UN 1950, GB 12268-2025): the pressurised
+        # receptacle is the primary hazard (class 2 has no packing group);
+        # any other candidate class becomes a subsidiary risk, as with the
+        # liquid/solid NOS entries above. A specific single-substance entry
+        # (checked above) still wins over this generic one.
+        subs = list(cand)
+        entry = _AEROSOL_ENTRY
+        subsidiary = subs[0] if subs else None
+        primary, pg = aerosol_div, None
+        if len(subs) > 1:
+            notes.append(f"存在多个次要危险性 {subs}，已取第一个选择条目，需人工确认")
+        notes.append(f"气溶胶：按 GB 30000.4 类别确定分项 {aerosol_div}，UN 1950（GB 12268-2025）")
     if entry is None:
         entry = _NOS.get((primary, subsidiary, phys)) or _NOS.get((primary, None, phys))
         if entry is not None and (primary, subsidiary, phys) not in _NOS:
             notes.append(f"无 {primary}+{subsidiary} 的组合条目，已按主危险性选择，需人工确认")
     if entry is None:
+        # BUG-2: say why no UN number could be derived instead of a bare
+        # "please specify" — the reason decides what the human must do.
+        # The note is worded so the SDS builder surfaces it as a warning
+        # (its notes loop passes through "需人工" items).
+        if props.phys_state == "gas":
+            reason = ("气体产品无通用未另作规定条目：压缩气体与液化气体分属不同条目"
+                      "（GB 12268 如 UN 1955/3162），现有数据未区分气体状态")
+        elif props.phys_state == "paste":
+            reason = "糊状产品无对应的通用未另作规定条目（液态 / 固态条目均不适用）"
+        elif props.phys_state == "aerosol":
+            reason = "气溶胶易燃性未确定（缺少燃烧热 / 点火距离 / 泡沫试验数据），无法确定 2.1 / 2.2 分项"
+        else:
+            reason = ""
+        basis = ("无法自动选择 UN 编号，请人工指定" if not reason
+                 else f"无法自动选择 UN 编号（{reason}），请人工指定")
+        notes.append(f"无法自动选择 UN 编号，需人工指定：{reason}" if reason else "无法自动选择 UN 编号，需人工指定")
         return {"regulated": True, "needs_review": True, "transport_class": primary, "packing_group": pg,
                 "subsidiary_risk": subsidiary, "un_number": None,
-                "basis": "无法自动选择 UN 编号，请人工指定", "notes": notes}
+                "basis": basis, "notes": notes}
 
     technical = []
     if "未另作规定" in entry[1]:
@@ -173,6 +245,6 @@ def derive_transport(result: ClassificationResult, props: MixtureProperties, com
         "packing_group": pg,
         "environmentally_hazardous": env,
         "marine_pollutant": env,
-        "basis": f"由 GB 30000 分类推导：{cand or '仅环境危害'}",
+        "basis": f"由 GB 30000 分类推导：{cand or ('气溶胶' if aerosol_div is not None else '仅环境危害')}",
         "notes": notes,
     }

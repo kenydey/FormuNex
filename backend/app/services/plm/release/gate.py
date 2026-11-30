@@ -613,6 +613,30 @@ def _check_consistency(c: Check, docs: list[RegulatoryDocumentRow | DocumentData
             c.fail(item_key("un_number", reg),
                    f"各语言 SDS 的 UN 号不一致{suffix}：" + "，".join(
                        f"SDS {lang} {u or '不受管制'}" for lang, u in sorted(uns.items())))
+    # BUG-2 (2026-11-30 review): a regulated product with no UN number must
+    # not pass the gate. The cross-language comparison above lets
+    # None == None through, and the SDS used to render a bare "—" for the
+    # missing number. The facts now carry transport_regulated, so "not
+    # regulated" (un_number legitimately None) is distinct from "regulated
+    # but no UN number derived" (must be specified by a human and the SDS
+    # regenerated). Never waivable: an SDS without a UN number for a
+    # regulated product is incomplete for shipment, not a judgement call.
+    # Facts written before transport_regulated existed carry no flag and
+    # are skipped here — those SDS documents must be regenerated to be
+    # judged by this check.
+    for d in docs:
+        if d.doc_type != "sds":
+            continue
+        f = _facts(d)
+        if not f or not f.get("transport_regulated"):
+            continue
+        if f.get("un_number"):
+            continue
+        reg = getattr(d, "regulation", None) or DEFAULT_REGULATION
+        suffix = "" if reg == "CN" else f" [{reg}]"
+        c.fail(item_key("un_number", reg, d.lang),
+               f"SDS {d.lang}{suffix}：产品受运输法规管制但未推导出 UN 编号，"
+               "须人工指定 UN 编号后重新生成 SDS", waivable=False)
     c.evidence["compared"] = {k: v for k, v in values.items()}
 
 

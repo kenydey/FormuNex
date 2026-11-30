@@ -96,6 +96,30 @@ def test_gas_and_paste_get_no_liquid_nos_entry():
     assert derive_transport(result, props, comps)["un_number"] == "1993"
 
 
+def test_sds_facts_carry_transport_regulated_flag():
+    # BUG-2: the gate tells "not regulated" apart from "regulated but no
+    # UN number" through meta.facts.transport_regulated.
+    doc = _sds()
+    assert doc["meta"]["facts"]["transport_regulated"] is True
+    assert doc["meta"]["facts"]["un_number"] == "1993"
+
+
+def test_sds_regulated_without_un_number_warns_with_the_reason():
+    # A regulated product whose UN number could not be derived (gas/paste
+    # or undetermined aerosol division) must not render a bare "—": the
+    # derivation note reaches the document warnings.
+    cls = _classification()
+    cls["transport"] = {"regulated": True, "un_number": None, "proper_shipping_name_zh": "",
+                        "proper_shipping_name_en": "", "transport_class": "8",
+                        "packing_group": "II", "marine_pollutant": False,
+                        "notes": ["无法自动选择 UN 编号，需人工指定：糊状产品无对应的通用未另作规定条目"],
+                        "basis": "无法自动选择 UN 编号，请人工指定"}
+    doc = _sds(cls=cls)
+    assert doc["meta"]["facts"]["transport_regulated"] is True
+    assert doc["meta"]["facts"]["un_number"] is None
+    assert any("无法自动选择 UN 编号" in w for w in _warnings(doc))
+
+
 def test_transport_mismatch_note_becomes_sds_warning():
     cls = _classification()
     cls["transport"] = {"regulated": True, "un_number": "1993", "proper_shipping_name_zh": "易燃液体",

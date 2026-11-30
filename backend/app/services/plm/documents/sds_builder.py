@@ -563,6 +563,10 @@ def build_sds(ctx: SdsContext) -> dict:
         "pictograms": [p["code"] for p in cls.get("pictograms", [])], "signal_word": cls.get("signal_word"),
         "h_codes": list(cls.get("h_codes", [])), "p_codes": list(cls.get("p_codes", [])),
         "un_number": tr.get("un_number") if tr.get("regulated") else None,
+        # BUG-2: the gate must tell "not regulated" apart from "regulated
+        # but no UN number derived". Facts written before this key existed
+        # carry no flag and are skipped by the gate check.
+        "transport_regulated": bool(tr.get("regulated")),
         "properties": {k: v.get("value") for k, v in ctx.properties.items()
                        if isinstance(v, dict) and isinstance(v.get("value"), (int, float))},
     }

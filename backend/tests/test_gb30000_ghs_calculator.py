@@ -454,6 +454,77 @@ def test_nos_entry_names_technical_constituents():
     assert t["technical_names"] == ["二甲苯", "乙酸丁酯"]
 
 
+# --------------------------------------------------------------------------- transport (BUG-2, 2026-11-30 review):
+# aerosol / gas / paste products. The UN number for aerosols comes from the
+# repo's GB 12268-2025 table (UN 1950); the division is derived from the
+# GHS aerosol category the engine already produced. Gas and paste have no
+# generic entry in the repo data, so they still end without a UN number —
+# the release gate (G7) blocks those instead of letting them ship.
+
+
+def _aerosol_transport(comps, props):
+    return classify(comps, props).transport
+
+
+def test_aerosol_category_1_gets_un1950_division_2_1():
+    t = _aerosol_transport(
+        [Component("丁烷", 90.0, "106-97-8", hazards=[H("flammable_gas", "1A", "H220")])],
+        MixtureProperties(phys_state="aerosol", heat_of_combustion_kj_g=45.0))
+    assert (t["un_number"], t["transport_class"], t["packing_group"], t["subsidiary_risk"]) == ("1950", "2.1", None, None)
+    assert t["regulated"] is True and t["needs_review"] is True
+
+
+def test_aerosol_category_2_gets_un1950_division_2_1():
+    t = _aerosol_transport(
+        [Component("丁烷", 50.0, "106-97-8", hazards=[H("flammable_gas", "1A", "H220")])],
+        MixtureProperties(phys_state="aerosol", heat_of_combustion_kj_g=25.0))
+    assert (t["un_number"], t["transport_class"]) == ("1950", "2.1")
+
+
+def test_aerosol_category_3_gets_un1950_division_2_2():
+    t = _aerosol_transport(
+        [Component("丁烷", 0.5, "106-97-8", hazards=[H("flammable_gas", "1A", "H220")]),
+         Component("水", 99.5, WATER)],
+        MixtureProperties(phys_state="aerosol", heat_of_combustion_kj_g=10.0))
+    assert (t["un_number"], t["transport_class"], t["packing_group"]) == ("1950", "2.2", None)
+
+
+def test_aerosol_corrosive_contents_gets_un1950_with_subsidiary_8():
+    # The reviewer's repro case: skin corrosion 1B 20 % as an aerosol.
+    t = _aerosol_transport(
+        [Component("腐蚀剂", 20.0, "111-11-1", hazards=[H("skin_corrosion", "1B", "H314")]),
+         Component("水", 80.0, WATER)],
+        MixtureProperties(phys_state="aerosol"))
+    assert (t["un_number"], t["transport_class"], t["subsidiary_risk"]) == ("1950", "2.2", "8")
+
+
+def test_aerosol_with_undetermined_flammability_gets_no_un_number():
+    # Flammable contents but no aerosol test data: the division cannot be
+    # derived, so no UN number is guessed.
+    t = _aerosol_transport(
+        [Component("丁烷", 50.0, "106-97-8", hazards=[H("flammable_gas", "1A", "H220")]),
+         Component("腐蚀剂", 20.0, "111-11-1", hazards=[H("skin_corrosion", "1B", "H314")]),
+         Component("水", 30.0, WATER)],
+        MixtureProperties(phys_state="aerosol"))
+    assert t["un_number"] is None and t["regulated"] is True
+    assert "无法自动选择" in t["basis"] and "2.1 / 2.2" in t["basis"]
+    assert any("需人工指定" in n for n in t["notes"])
+
+
+def test_gas_and_paste_products_still_get_no_un_number():
+    # No generic entry in the repo data fits them: gas NOS entries split on
+    # compressed vs liquefied (inputs do not record it), and a paste is
+    # neither a liquid nor a solid entry. The basis must say so.
+    for state, reason in (("gas", "压缩气体与液化气体"), ("paste", "糊状产品")):
+        t = _aerosol_transport(
+            [Component("腐蚀剂", 20.0, "111-11-1", hazards=[H("skin_corrosion", "1B", "H314")]),
+             Component("水", 80.0, WATER)],
+            MixtureProperties(phys_state=state))
+        assert t["regulated"] is True and t["un_number"] is None
+        assert "无法自动选择" in t["basis"] and reason in t["basis"]
+        assert any("需人工指定" in n for n in t["notes"])
+
+
 # --------------------------------------------------------------------------- an end-to-end example
 
 

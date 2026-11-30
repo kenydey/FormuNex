@@ -18,8 +18,10 @@ def test_pareto_nan_rows_never_occupy_frontier():
     assert compute_pareto_ranks([[1.0, 2.0], [2.0, 1.0], [1.0, 1.0]], objs) == [0, 0, 1]
 
 
-def _doc(doc_id, lang, reg, un, density=None):
+def _doc(doc_id, lang, reg, un, density=None, regulated=None):
     facts = {"un_number": un}
+    if regulated is not None:
+        facts["transport_regulated"] = regulated
     if density is not None:
         facts["properties"] = {"density_g_cm3": density}
     return SimpleNamespace(id=doc_id, doc_type="sds", lang=lang, regulation=reg, version_no=1,
@@ -39,6 +41,45 @@ def test_g7_un_number_grouped_by_regulation():
     _check_consistency(c, [_doc("d1", "zh-CN", "CN", "1993", density=1.35),
                            _doc("d2", "en-US", "CN", "1993", density=1.45)])
     assert any("density_g_cm3" in i["message"] for i in c.items)
+
+
+def test_g7_regulated_sds_without_un_number_fails():
+    # BUG-2 (2026-11-30 review): None == None across languages used to pass;
+    # a regulated product with no UN number must now fail G7, never waivable.
+    from app.services.plm.release.gate import Check, _check_consistency
+    c = Check("consistency", "G7", "t")
+    _check_consistency(c, [_doc("d1", "zh-CN", "CN", None, regulated=True),
+                           _doc("d2", "en-US", "CN", None, regulated=True)])
+    fails = [i for i in c.items if i["key"].startswith("un_number")]
+    assert len(fails) == 2
+    assert all(i["waivable"] is False for i in fails)
+    assert all("未推导出 UN 编号" in i["message"] for i in fails)
+
+
+def test_g7_unregulated_sds_without_un_number_passes():
+    from app.services.plm.release.gate import Check, _check_consistency
+    c = Check("consistency", "G7", "t")
+    _check_consistency(c, [_doc("d1", "zh-CN", "CN", None, regulated=False)])
+    assert not [i for i in c.items if i["key"].startswith("un_number")]
+
+
+def test_g7_regulated_sds_with_un_number_passes():
+    from app.services.plm.release.gate import Check, _check_consistency
+    c = Check("consistency", "G7", "t")
+    _check_consistency(c, [_doc("d1", "zh-CN", "CN", "1950", regulated=True),
+                           _doc("d2", "en-US", "CN", "1950", regulated=True)])
+    assert not [i for i in c.items if i["key"].startswith("un_number")]
+
+
+def test_g7_sds_without_transport_regulated_flag_is_not_judged():
+    # Facts written before transport_regulated existed carry no flag: the
+    # gate cannot tell "not regulated" from "regulated but no UN number",
+    # so it skips them instead of failing every old unregulated SDS.
+    # Those documents must be regenerated to be judged by this check.
+    from app.services.plm.release.gate import Check, _check_consistency
+    c = Check("consistency", "G7", "t")
+    _check_consistency(c, [_doc("d1", "zh-CN", "CN", None)])
+    assert not [i for i in c.items if i["key"].startswith("un_number")]
 
 
 def test_g2_evaluates_per_regulation(monkeypatch):
