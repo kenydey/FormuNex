@@ -443,6 +443,12 @@ class BM25FAISSStore:
 def _minmax_norm(scores) -> list[float]:
     mn, mx = min(scores), max(scores)
     if mx == mn:
+        # R-1: 全等分须区分“全零”与“全等非零分”。
+        # 全零 = BM25 无任何匹配证据（rank_bm25 对零匹配查询确定返回全 0），
+        # 归一化后仍为 0，不得被赋予中位分 0.5 穿透下游 0.35 阈值；
+        # 全等非零分 = 所有文档同等匹配，保持现有 0.5 行为。
+        if mx == 0:
+            return [0.0] * len(scores)
         return [0.5] * len(scores)
     return [(s - mn) / (mx - mn) for s in scores]
 
