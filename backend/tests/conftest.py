@@ -47,6 +47,16 @@ os.environ.setdefault(
     "FORMUNEX_DB_URL",
     "sqlite:///" + (Path(tempfile.mkdtemp(prefix="formunex-test-db-")) / "formunex.db").as_posix(),
 )
+# Task snapshots default to ``$TMPDIR/formunex_tasks`` — a directory shared
+# across runs that grows without bound (127k files / 795 MB seen in the
+# sandbox) while every TestClient lifespan spawns reap threads that glob
+# and JSON-parse the whole directory. A session-scoped temp directory keeps
+# runs from sharing the pile-up; tests that need their own directory still
+# set ``FORMUNEX_TASK_DIR`` themselves via monkeypatch.
+os.environ.setdefault(
+    "FORMUNEX_TASK_DIR",
+    tempfile.mkdtemp(prefix="formunex-test-tasks-"),
+)
 
 
 # ── throwaway databases do not fsync ────────────────────────────────────────

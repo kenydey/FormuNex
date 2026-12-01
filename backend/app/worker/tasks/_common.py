@@ -22,6 +22,7 @@ from typing import Any
 import json
 import logging
 import re
+import threading
 import time
 
 # Logger name stays app.worker.tasks across the split so
@@ -33,6 +34,16 @@ logger = logging.getLogger("app.worker.tasks")
 # Task ids are uuids or ``<prefix>-<hex>``; anything else must never become part of a file name (``../x`` wrote outside
 # the task directory).
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+# Single-flight guard for reap_stalled_snapshots (2026-12-01 openapi hang):
+# lifespan starts one reap thread per TestClient(app) plus a periodic one,
+# so dozens of passes used to glob + JSON-parse the same task directory
+# concurrently and starve request threads. At most one pass runs per
+# process; a concurrent caller returns immediately with skipped=1 instead
+# of queueing — the next scheduled pass retries, so reaping/pruning are
+# deferred, never lost.
+_REAP_LOCK = threading.Lock()
 
 
 
@@ -394,49 +405,59 @@ def reap_stalled_snapshots(
     mtime pre-filter means only stale candidates are parsed, and a
     reaped file's refreshed mtime keeps it out of the same pass's
     prune step.
+
+    Single-flight: at most one pass runs per process. A concurrent
+    caller returns immediately with ``skipped=1`` instead of queueing
+    behind the running pass — the next scheduled pass retries, so
+    reaping and pruning are deferred, never lost.
     """
-    root = _task_persist_dir()
-    stats = {"reaped": 0, "pruned": 0}
-    if not root.is_dir():
-        return stats
-    live = live_ids or set()
-    now = time.time()
-    reap_before = now - max_age_hours * 3600.0
-    prune_before = now - retention_days * 86400.0
+    if not _REAP_LOCK.acquire(blocking=False):
+        return {"reaped": 0, "pruned": 0, "skipped": 1}
     try:
-        paths = list(root.glob("*.json"))
-    except OSError:
-        return stats
-    for path in paths:
-        task_id = path.stem
-        if not _TASK_ID_RE.fullmatch(task_id):
-            continue
+        root = _task_persist_dir()
+        stats = {"reaped": 0, "pruned": 0, "skipped": 0}
+        if not root.is_dir():
+            return stats
+        live = live_ids or set()
+        now = time.time()
+        reap_before = now - max_age_hours * 3600.0
+        prune_before = now - retention_days * 86400.0
         try:
-            mtime = path.stat().st_mtime
+            paths = list(root.glob("*.json"))
         except OSError:
-            continue
-        if mtime >= reap_before and mtime >= prune_before:
-            continue
-        try:
-            snap = load_persisted_task(task_id)
-        except Exception:  # noqa: BLE001 - fail-open per file
-            continue
-        if snap is None:
-            continue
-        state = getattr(snap.state, "value", snap.state)
-        try:
-            if mtime < reap_before and state in ("running", "pending") and task_id not in live:
-                _persist_terminal(
-                    task_id, snap.kind, None, failed=True,
-                    message=f"任务超过 {max_age_hours:g} 小时无进展，worker 可能已崩溃，回收为失败",
-                )
-                stats["reaped"] += 1
-            elif mtime < prune_before and state in ("completed", "failed", "cancelled"):
-                path.unlink(missing_ok=True)
-                stats["pruned"] += 1
-        except Exception:  # noqa: BLE001 - fail-open per file
-            continue
-    return stats
+            return stats
+        for path in paths:
+            task_id = path.stem
+            if not _TASK_ID_RE.fullmatch(task_id):
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= reap_before and mtime >= prune_before:
+                continue
+            try:
+                snap = load_persisted_task(task_id)
+            except Exception:  # noqa: BLE001 - fail-open per file
+                continue
+            if snap is None:
+                continue
+            state = getattr(snap.state, "value", snap.state)
+            try:
+                if mtime < reap_before and state in ("running", "pending") and task_id not in live:
+                    _persist_terminal(
+                        task_id, snap.kind, None, failed=True,
+                        message=f"任务超过 {max_age_hours:g} 小时无进展，worker 可能已崩溃，回收为失败",
+                    )
+                    stats["reaped"] += 1
+                elif mtime < prune_before and state in ("completed", "failed", "cancelled"):
+                    path.unlink(missing_ok=True)
+                    stats["pruned"] += 1
+            except Exception:  # noqa: BLE001 - fail-open per file
+                continue
+        return stats
+    finally:
+        _REAP_LOCK.release()
 
 
 def list_persisted_task_ids(limit: int = 1000) -> list[tuple[str, float]]:
