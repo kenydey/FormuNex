@@ -57,6 +57,17 @@ os.environ.setdefault(
     "FORMUNEX_TASK_DIR",
     tempfile.mkdtemp(prefix="formunex-test-tasks-"),
 )
+# The ColBERT evidence registry defaults to ``./data/colbert_index`` — a
+# CWD-relative directory inside the checkout. Left alone, the suite reads and
+# writes the developer's real registry, so a test's outcome depends on the
+# registry's history (e.g. test_research_endpoint only passes once enough
+# documents have accumulated in it). A session-scoped temp directory keeps
+# runs from sharing the pile-up; tests that need their own directory still
+# set ``FORMUNEX_COLBERT_INDEX_DIR`` themselves via monkeypatch.
+os.environ.setdefault(
+    "FORMUNEX_COLBERT_INDEX_DIR",
+    tempfile.mkdtemp(prefix="formunex-test-colbert-"),
+)
 
 
 # ── throwaway databases do not fsync ────────────────────────────────────────

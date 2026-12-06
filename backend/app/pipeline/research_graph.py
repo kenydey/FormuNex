@@ -598,6 +598,30 @@ def _needs_fallback(state: ResearchGraphState, mode: Literal["recommend", "deep"
     return True
 
 
+def _merge_fallback_evidence(
+    retrieved: list[Evidence], fallback: list[Evidence]
+) -> list[Evidence]:
+    """Merge fallback evidence into second-round retrieval results.
+
+    On identifier clash keep the higher relevance, mirroring
+    ``subquestions.merge_evidence``'s "best relevance kept" contract: the
+    second retrieve re-scores freshly indexed fallback evidence (a zero-overlap
+    item re-scores to 0.0 after R-1's _minmax_norm change), and the stale 0.0
+    copy must not displace the live fallback copy.
+    """
+    merged = list(retrieved)
+    by_key = {e.identifier or e.title: i for i, e in enumerate(merged)}
+    for e in fallback:
+        key = e.identifier or e.title
+        if key in by_key:
+            if (e.relevance or 0) > (merged[by_key[key]].relevance or 0):
+                merged[by_key[key]] = e
+        else:
+            by_key[key] = len(merged)
+            merged.append(e)
+    return merged
+
+
 def _run_crag_retrieval(
     state: ResearchGraphState,
     settings: Settings,
@@ -629,10 +653,9 @@ def _run_crag_retrieval(
         # 再 grade —— 此前 fallback 写 state["evidence"] 被 retrieve 直接覆盖。
         fb = state.get("fallback_evidence") or []
         if fb:
-            seen = {e.identifier or e.title for e in (state.get("evidence") or [])}
-            state["evidence"] = list(state.get("evidence") or []) + [
-                e for e in fb if (e.identifier or e.title) not in seen
-            ]
+            state["evidence"] = _merge_fallback_evidence(
+                state.get("evidence") or [], fb
+            )
         state = grade_node(state, settings)
 
     return state
