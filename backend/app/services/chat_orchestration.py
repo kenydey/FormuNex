@@ -1224,6 +1224,19 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
                 project_id=req.project_id,
             )
 
+        # 联网搜索批 0 度量（默认关；只记录不改变回答）。
+        from ..services.chat_measurement import record_chat_turn
+
+        record_chat_turn(
+            settings,
+            question=question,
+            path="sync",
+            sources_audit=sources_audit,
+            reviewer=evidence_reviewer,
+            data_sources=data_sources,
+            citation_count=len(citations),
+        )
+
         return ChatResponse(
             answer=answer,
             citations=[sanitize_evidence(c) for c in citations],
@@ -1652,6 +1665,19 @@ def _stream_done_payload(
     }
     if tools_used is not None:
         payload["tools_used"] = tools_used
+    # 联网搜索批 0 度量（默认关；三条流式收尾共用此构造器，一处埋点全覆盖）。
+    from ..config import get_settings
+    from ..services.chat_measurement import record_chat_turn
+
+    record_chat_turn(
+        get_settings(),
+        question=req.question,
+        path="stream",
+        sources_audit=sources_audit,
+        reviewer=reviewer,
+        data_sources=plan.get("data_sources"),
+        citation_count=len(citations or []),
+    )
     return payload
 
 

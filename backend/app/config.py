@@ -751,6 +751,9 @@ class Settings(BaseSettings):
     # Skills / Evidence / Connectors / MCP (OpenScience-inspired upgrade, default conservative).
     chat_composer_plus_enabled: bool = True
     chat_skills_runtime_enabled: bool = True
+    # 联网搜索批 0 度量：每轮记录时效性信号 + unsupported 率基线
+    # （结构化日志，只记录不改变回答；默认关，灰度开启采集）。
+    chat_web_search_measurement_enabled: bool = False
     # off | paperqa | hybrid_strict — global default; per-request mode overrides when set.
     evidence_synthesis_mode: str = "off"
     evidence_doi_verify_enabled: bool = True
