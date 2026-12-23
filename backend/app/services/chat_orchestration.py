@@ -435,6 +435,66 @@ _RETRIEVAL_DEGRADED_MODES = ("degraded", "keyword", "stale")
 
 
 
+def _maybe_augment_with_web(req, settings, query, sources):
+    """联网批 1 双管线共用接线：请求开关 + 总闸双开才搜。
+
+    未请求 → (sources, None) 零行为变化；总闸关 → meta 明示 disabled
+    但不发 notices（部署方决定）；搜索失败由 augment_with_web 降级。
+    """
+    if not getattr(req, "web_search", False):
+        return sources, None
+    if not getattr(settings, "chat_web_search_enabled", False):
+        return sources, {
+            "requested": True,
+            "performed": False,
+            "provider": None,
+            "result_count": 0,
+            "cited_count": 0,
+            "cached": False,
+            "date_min": None,
+            "date_max": None,
+            "date_approx": False,
+            "degraded_reason": "disabled",
+            "latency_ms": None,
+        }
+    try:
+        from ..services.chat_web_search import augment_with_web
+
+        merged, meta = augment_with_web(query, sources, settings=settings)
+        return [sanitize_evidence(e) for e in merged], meta
+    except Exception as exc:  # noqa: BLE001 — 联网是增广，永不阻塞回答
+        logger.debug("chat web search augment skipped: %s", exc)
+        return sources, {
+            "requested": True,
+            "performed": False,
+            "provider": None,
+            "result_count": 0,
+            "cited_count": 0,
+            "cached": False,
+            "date_min": None,
+            "date_max": None,
+            "date_approx": False,
+            "degraded_reason": "failed",
+            "latency_ms": None,
+        }
+
+
+def _web_done_fields(meta, citations, data_sources) -> dict:
+    """done 负载的 web 三字段：meta 回填 cited_count、data_sources 含
+    "web"（实际进 citations 才算）、联网状态 notices。"""
+    from ..services.chat_web_search import finalize_web_meta, web_notices
+
+    final_meta = finalize_web_meta(meta, citations)
+    out_sources = list(data_sources or [])
+    if final_meta and final_meta.get("cited_count") and "web" not in out_sources:
+        out_sources.append("web")
+    return {
+        "web_search": final_meta,
+        "data_sources": out_sources if data_sources is not None else None,
+        "web_notices": web_notices(final_meta),
+    }
+
+
 def _retrieval_degradation_notices(kb_used: int, req: ChatRequest | None = None) -> list[dict]:
     """B-1: BM25-only 退化显式提示（另含深度模式的降级提示）。
 
@@ -891,6 +951,10 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
                 sources = sources + [sanitize_evidence(e) for e in extra]
         except Exception as exc:  # noqa: BLE001
             logger.debug("connector enrich skipped: %s", exc)
+        # 联网批 1：连接器证据之后、澄清之前；开关开 = 每轮必搜。
+        sources, web_meta = _maybe_augment_with_web(
+            req, settings, retrieval_query, sources
+        )
         _mark("kb_augment")
 
         clarification = detect_clarification(
@@ -1200,6 +1264,11 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
             + _reviewer_notices(evidence_reviewer)
             + _citation_date_notices(answer)
         )
+        # 联网批 1：meta 回填 cited_count + data_sources/notices 明示。
+        _web_fields = _web_done_fields(web_meta, citations, data_sources)
+        web_meta = _web_fields["web_search"]
+        data_sources = _web_fields["data_sources"]
+        notices = notices + _web_fields["web_notices"]
         try:
             from ..services.scholar_helpers import build_evidence_provenance
 
@@ -1260,6 +1329,7 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
             mcp_tool_results=mcp_tool_results,
             data_sources=data_sources,
             notices=notices or None,
+            web_search=web_meta,
         )
     except HTTPException:
         raise
@@ -1329,6 +1399,11 @@ def _stream_answer_plan(req: "ChatRequest", settings):
             sources = sources + [sanitize_evidence(e) for e in extra]
     except Exception as exc:  # noqa: BLE001
         logger.debug("stream connector enrich skipped: %s", exc)
+    # 联网批 1：与同步同位置接线，web 证据随 sources 进 BM25/rerank，
+    # [^n] 同序不变量（Fix B-Q1）天然保持。
+    sources, web_meta = _maybe_augment_with_web(
+        req, settings, retrieval_query, sources
+    )
 
     clarification = detect_clarification(
         question, history, req.clarified_entities, settings=settings
@@ -1430,6 +1505,7 @@ def _stream_answer_plan(req: "ChatRequest", settings):
         "selected_skills": list(req.selected_skills or []),
         "selected_mcp_servers": list(req.selected_mcp_servers or []),
         "data_sources": data_sources,
+        "web_search": web_meta,
     }
 
 
@@ -1633,13 +1709,16 @@ def _stream_done_payload(
     citation_binding / mode + 退化 notices + 门 notices + reviewer notices。
     tools_used 仅化学工具路径传（主 token 流不含该键）。
     """
+    _web_fields = _web_done_fields(
+        plan.get("web_search"), citations, plan.get("data_sources")
+    )
     payload: dict = {
         "type": "done",
         "answer": answer,
         "citations": citations,
         "rag_backend": active_rag_backend(),
         "kb_chunks_used": kb_used,
-        "data_sources": plan.get("data_sources"),
+        "data_sources": _web_fields["data_sources"],
         "entity_resolution": plan["entity_resolution"],
         "kg_retrieval_stats": plan["kg_stats"],
         "clarification": plan["clarification"],
@@ -1661,7 +1740,9 @@ def _stream_done_payload(
             + list(gate_notices or [])
             + _reviewer_notices(reviewer)
             + _citation_date_notices(answer)
+            + _web_fields["web_notices"]
         ) or None,
+        "web_search": _web_fields["web_search"],
     }
     if tools_used is not None:
         payload["tools_used"] = tools_used
@@ -1675,7 +1756,7 @@ def _stream_done_payload(
         path="stream",
         sources_audit=sources_audit,
         reviewer=reviewer,
-        data_sources=plan.get("data_sources"),
+        data_sources=_web_fields["data_sources"],
         citation_count=len(citations or []),
     )
     return payload
@@ -1748,6 +1829,8 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                     "mode": plan.get("mode") or req.mode,
                     # QA-03：精排 applied/backend 可观测。
                     "rerank": plan.get("rerank"),
+                    # 联网批 1：搜索 meta 先行回显（批 2 实时 step 再拆）。
+                    "web_search": plan.get("web_search"),
                 }
             )
 
@@ -1774,6 +1857,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                         )
                         if _chart is not None and _chart.answer:
                             chart_hit = True
+                            _chart_web = _web_done_fields(
+                                plan.get("web_search"), [], plan.get("data_sources")
+                            )
                             yield _sse({"type": "phase", "phase": "chart_vlm"})
                             yield _sse({"type": "token", "delta": _chart.answer})
                             yield _sse(
@@ -1788,7 +1874,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                                         "model": _chart.model,
                                     },
                                     "kb_chunks_used": kb_used,
-                                    "data_sources": plan.get("data_sources"),
+                                    "data_sources": _chart_web["data_sources"],
+                                    "web_search": _chart_web["web_search"],
+                                    "notices": _chart_web["web_notices"] or None,
                                     "clarification": plan["clarification"],
                                 }
                             )
@@ -1869,6 +1957,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                         )
                     except Exception:  # noqa: BLE001
                         pass
+                    _pq_web = _web_done_fields(
+                        plan.get("web_search"), citations, plan.get("data_sources")
+                    )
                     yield _sse(
                         {
                             "type": "done",
@@ -1876,7 +1967,8 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             "citations": [sanitize_evidence(c) for c in citations],
                             "rag_backend": "paperqa",
                             "kb_chunks_used": kb_used,
-                            "data_sources": plan.get("data_sources"),
+                            "data_sources": _pq_web["data_sources"],
+                            "web_search": _pq_web["web_search"],
                             "entity_resolution": plan["entity_resolution"],
                             "kg_retrieval_stats": plan["kg_stats"],
                             "clarification": plan["clarification"],
@@ -1895,7 +1987,8 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             "notices": list(_retrieval_degradation_notices(kb_used, req) or [])
                             + list(gate_notices or [])
                             + _reviewer_notices(reviewer)
-                            + _citation_date_notices(answer) or None,
+                            + _citation_date_notices(answer)
+                            + _pq_web["web_notices"] or None,
                         }
                     )
                     return
@@ -2087,6 +2180,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             )
                         except Exception:  # noqa: BLE001
                             pass
+                    _struct_web = _web_done_fields(
+                        plan.get("web_search"), citations, plan.get("data_sources")
+                    )
                     yield _sse(
                         {
                             "type": "done",
@@ -2094,7 +2190,8 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             "citations": [sanitize_evidence(c) for c in citations],
                             "rag_backend": active_rag_backend(),
                             "kb_chunks_used": kb_used,
-                            "data_sources": plan.get("data_sources"),
+                            "data_sources": _struct_web["data_sources"],
+                            "web_search": _struct_web["web_search"],
                             "structured": structured,
                             "clarification": plan["clarification"],
                             "rewritten_query": plan["rewritten_query"],
@@ -2109,7 +2206,7 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             # B-1: BM25-only 退化提示位 + P1-4 门 notices 合并。
                             # v16 P3-11: reviewer fail-open 提示位。
                             # QA-06：citation_date guard 收尾（提示级）。
-                            "notices": list(_degr_notices) + list(gate_notices or []) + _reviewer_notices(evidence_reviewer) + _citation_date_notices(answer) or None,
+                            "notices": list(_degr_notices) + list(gate_notices or []) + _reviewer_notices(evidence_reviewer) + _citation_date_notices(answer) + _struct_web["web_notices"] or None,
                         }
                     )
                     return

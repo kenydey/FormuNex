@@ -754,6 +754,16 @@ class Settings(BaseSettings):
     # 联网搜索批 0 度量：每轮记录时效性信号 + unsupported 率基线
     # （结构化日志，只记录不改变回答；默认关，灰度开启采集）。
     chat_web_search_measurement_enabled: bool = False
+    # 主聊天联网搜索总闸（批 1 后端接线）：默认关，灰度期部署方开启后
+    # 前端才显示滑块、后端才接受请求级 web_search；用户开关本身默认关。
+    # 关闸即回滚（零行为变化，无入库无迁移）。
+    chat_web_search_enabled: bool = False
+    chat_web_search_limit: int = 5
+    chat_web_search_timeout_sec: float = 8.0
+    chat_web_search_cache_ttl_sec: float = 900.0
+    # web-only claim 置信度封顶（仿 wiki_claim_confidence_cap；无日期更严）。
+    web_claim_confidence_cap: float = 0.6
+    web_claim_confidence_cap_undated: float = 0.5
     # off | paperqa | hybrid_strict — global default; per-request mode overrides when set.
     evidence_synthesis_mode: str = "off"
     evidence_doi_verify_enabled: bool = True

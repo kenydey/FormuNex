@@ -68,6 +68,10 @@ FLAG_REGISTRY: tuple[EnvFlag, ...] = (
     EnvFlag("chat_skills_runtime_enabled", "对话技能运行时",
             "允许加载 SKILL.md 对话技能并注入提示词（设置页 Skills）。",
             "agent"),
+    EnvFlag("chat_web_search_enabled", "主聊天联网搜索",
+            "总闸：开启后对话框显示联网搜索滑块，用户逐会话显式开启才"
+            "联网（Tavily → SerpAPI → DuckDuckGo 兜底链）；默认关。",
+            "agent", "需网络"),
     EnvFlag("chat_web_search_measurement_enabled", "联网搜索批 0 度量",
             "主聊天每轮记录时效性问题信号与 unsupported 率基线（结构化日志，"
             "不改变回答行为；默认关，采集期开启）。",

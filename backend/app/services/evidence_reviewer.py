@@ -166,6 +166,11 @@ REVIEWER_RUBRIC_PROMPT = """你是 Evidence Reviewer：一名严格但公平的"
 7. 单位/量级错误：单位换算或数量级与来源差 10 倍以上。反例：单位写法差异但数值一致 → 不算。
 8. 选择性引用：引用来源实际包含相反结论而回答隐瞒。反例：来源未讨论反面 → 不算隐瞒。
 
+## 网页证据口径（联网搜索）
+- CITATIONS 中标注 source 为 Tavily / SerpAPI (web) / DuckDuckGo 的条目是网页摘要（snippet，未经全文核验），支撑范围只到摘要实际写明的内容；回答超出摘要细节的推断按弱支撑处理，不因摘要未提及而定罪为伪造。
+- 网页条目带 pub_date 时核对回答的时效表述与日期是否一致；标注日期未知的网页论断，回答未加日期限定只记 minor，不判 failure。
+- 网页与 KB/文献冲突时，回答明示冲突并以 KB/文献为准即合规；隐瞒冲突按选择性引用（5.4-8）处理。
+
 ## Finding 的证据约束（§5.9）
 finding.evidence 只能引用"实际读到的记录"：即下方 CITATIONS 列表中的条目，或回答正文中的具体句子。不得引用你没见过的来源。
 
@@ -203,21 +208,30 @@ _CITATION_SNIPPET_CAP = 300
 
 
 def _citation_brief(item: Any) -> dict[str, str]:
-    """从引用条目提取 title/doi/snippet（dict 或对象均可）。"""
+    """从引用条目提取 title/doi/snippet（dict 或对象均可）。
+
+    联网批 1：附带 source/pub_date，reviewer 才能按网页口径判定。
+    """
     if isinstance(item, dict):
         title = item.get("title") or item.get("name") or ""
         doi = item.get("doi") or ""
         snippet = (
             item.get("snippet") or item.get("abstract") or item.get("summary") or ""
         )
+        source = item.get("source") or ""
+        pub_date = item.get("pub_date") or ""
     else:
         title = getattr(item, "title", "") or ""
         doi = getattr(item, "doi", "") or ""
         snippet = getattr(item, "snippet", "") or getattr(item, "abstract", "") or ""
+        source = getattr(item, "source", "") or ""
+        pub_date = getattr(item, "pub_date", "") or ""
     return {
         "title": str(title),
         "doi": str(doi),
         "snippet": str(snippet)[:_CITATION_SNIPPET_CAP],
+        "source": str(source),
+        "pub_date": str(pub_date),
     }
 
 
@@ -281,7 +295,9 @@ def review_answer_llm(
 
         briefs = [_citation_brief(c) for c in (citations or [])[:_CITATION_CAP]]
         citations_block = "\n".join(
-            f"[{i + 1}] {b['title']} | doi: {b['doi'] or '无'} | {b['snippet']}"
+            f"[{i + 1}] {b['title']} | source: {b['source'] or '无'} | "
+            f"date: {b['pub_date'] or '日期未知'} | doi: {b['doi'] or '无'} | "
+            f"{b['snippet']}"
             for i, b in enumerate(briefs)
         ) or "(无引用)"
         prompt = REVIEWER_RUBRIC_PROMPT.format(
