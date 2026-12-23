@@ -1844,7 +1844,9 @@ def _stream_done_payload(
 
     record_chat_turn(
         get_settings(),
-        question=req.question,
+        # 防御：度量 fail-open 须含实参求值——req 缺 question 字段
+        # （如测试 SimpleNamespace）不得打断 done 负载构造。
+        question=getattr(req, "question", None) or plan.get("question") or "",
         path="stream",
         sources_audit=sources_audit,
         reviewer=reviewer,
