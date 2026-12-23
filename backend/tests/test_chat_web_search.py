@@ -396,3 +396,160 @@ def test_serpapi_web_relative_date_filled(monkeypatch):
     assert hits and hits[0].pub_date is not None
     assert hits[0].pub_year == int(hits[0].pub_date[:4])
     get_settings.cache_clear()
+
+
+# ── 批 2：流式实时 step（plan 前预搜拆分） ──────────────────────────────────
+
+
+def test_merge_prefetched_dedupes_against_sources():
+    existing = [_web("https://example.com/a/")]
+    hits = [_web(), _web("https://example.com/b")]
+    meta = {"performed": True, "provider": "Tavily", "result_count": 2,
+            "degraded_reason": None}
+    merged, out = cws.merge_prefetched_web(existing, hits, meta)
+    assert len(merged) == 2 and out["result_count"] == 1
+    assert out["degraded_reason"] is None
+
+
+def test_merge_prefetched_all_duplicate_marks_duplicate():
+    existing = [_web()]
+    meta = {"performed": True, "provider": "Tavily", "result_count": 1,
+            "degraded_reason": None}
+    merged, out = cws.merge_prefetched_web(existing, [_web()], meta)
+    assert len(merged) == 1 and out["result_count"] == 0
+    assert out["degraded_reason"] == "duplicate"
+
+
+def test_merge_prefetched_failed_meta_passthrough():
+    meta = {"performed": False, "provider": None, "result_count": 0,
+            "degraded_reason": "failed"}
+    merged, out = cws.merge_prefetched_web([], [], meta)
+    assert merged == [] and out == meta
+
+
+def test_web_step_event_three_states():
+    from app.services.chat_orchestration import _web_step_event
+
+    done = _web_step_event({"performed": True, "provider": "Tavily",
+                            "result_count": 5, "degraded_reason": None})
+    assert done["id"] == "phase:web_search"
+    assert done["title"] == "web_search_done" and done["status"] == "done"
+    assert done["detail"] == "Tavily · 5"
+    empty = _web_step_event({"performed": True, "result_count": 0,
+                             "degraded_reason": "empty"})
+    assert empty["title"] == "web_search_empty" and empty["status"] == "done"
+    failed = _web_step_event({"performed": False,
+                              "degraded_reason": "timeout"})
+    assert failed["title"] == "web_search_failed"
+    assert failed["status"] == "error"
+
+
+@pytest.fixture()
+def _stream_client(monkeypatch):
+    monkeypatch.setenv("FORMUNEX_API_AUTH_ENABLED", "false")
+    monkeypatch.setenv("FORMUNEX_DEEPSEEK_API_KEY", "test-dummy-key")
+    monkeypatch.setenv("FORMUNEX_LLM_PROVIDER", "deepseek")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    yield TestClient(app)
+    get_settings.cache_clear()
+
+
+def _stream_events(client, monkeypatch, *, gate_on):
+    """驱动 /api/chat/stream（假 LLM + 假 plan），返回 (events, plan_req)。"""
+    import json
+
+    import app.services.chat_claims as cc_mod
+    import app.services.chat_orchestration as chat_mod
+    import app.services.llm as llm_mod
+    from app.config import get_settings
+
+    if gate_on:
+        monkeypatch.setenv("FORMUNEX_CHAT_WEB_SEARCH_ENABLED", "true")
+        get_settings.cache_clear()
+    searched = []
+    monkeypatch.setattr(
+        "app.services.literature.search_internet",
+        lambda q, limit=5: searched.append(q) or [_web()],
+    )
+    monkeypatch.setattr(
+        llm_mod, "_openai_compatible_stream",
+        lambda prompt, api_key, model, max_tokens, base_url=None, *,
+        on_delta=None, disable_thinking=False: (
+            on_delta("答") if on_delta else None, "答")[1],
+    )
+    seen = {}
+
+    def fake_plan(req, settings):
+        seen["prefetch"] = getattr(req, "_web_prefetch", None)
+        return {
+            "question": req.question, "prompt": "p", "sources": [],
+            "kb_used": 0, "entity_resolution": None, "kg_stats": None,
+            "clarification": None, "rewritten_query": None, "relevant": [],
+            "web_search": (seen["prefetch"] or {}).get("meta"),
+            "data_sources": [],
+        }
+
+    monkeypatch.setattr(chat_mod, "_stream_answer_plan", fake_plan)
+    monkeypatch.setattr(cc_mod, "build_sourced_claims", lambda *a, **k: [])
+    resp = client.post(
+        "/api/chat/stream",
+        json={"question": "最新价格？", "sources": [], "web_search": True,
+              "response_format": "markdown"},
+    )
+    assert resp.status_code == 200
+    events = [json.loads(line[6:]) for line in resp.text.splitlines()
+              if line.startswith("data: ")]
+    return events, seen, searched
+
+
+def test_stream_web_phase_before_plan(monkeypatch, _stream_client):
+    events, seen, searched = _stream_events(
+        _stream_client, monkeypatch, gate_on=True)
+    assert searched, "总闸开 + 请求开必须预搜"
+    assert seen["prefetch"]["hits"], "预搜 hits 须挂到 req 供 plan 合并"
+    head = [(e["type"], e.get("phase") or e.get("title")) for e in events[:4]]
+    assert head == [
+        ("phase", "web_search"),
+        ("step", "web_search_done"),
+        ("phase", "retrieval"),
+        ("meta", None),
+    ]
+    assert events[1]["detail"] == "Tavily · 1"
+    assert events[3]["web_search"]["performed"] is True
+    assert events[-1]["type"] == "done"
+
+
+def test_stream_web_gate_off_no_phase_no_search(monkeypatch, _stream_client):
+    events, seen, searched = _stream_events(
+        _stream_client, monkeypatch, gate_on=False)
+    assert searched == [], "总闸关零搜索"
+    assert seen["prefetch"] is None
+    assert not any(e.get("phase") == "web_search" for e in events)
+    assert events[0] == {"type": "phase", "phase": "retrieval"}
+
+
+def test_maybe_augment_merges_prefetch_without_research(monkeypatch):
+    """plan 合并预搜 hits：不二次搜索，去重对真实 sources。"""
+    from types import SimpleNamespace as NS
+
+    from app.services import chat_orchestration as co
+
+    monkeypatch.setattr(
+        "app.services.literature.search_internet",
+        lambda q, limit=5: (_ for _ in ()).throw(AssertionError("不应再搜")),
+    )
+    req = NS(web_search=True, _web_prefetch={
+        "hits": [_web(), _web("https://example.com/b")],
+        "meta": {"performed": True, "provider": "Tavily", "result_count": 2,
+                 "degraded_reason": None},
+        "retrieval_query": "q", "rewritten_query": None,
+    })
+    sources, meta = co._maybe_augment_with_web(
+        req, _settings(), "q", [_web("https://example.com/a/")])
+    assert len(sources) == 2 and meta["result_count"] == 1
