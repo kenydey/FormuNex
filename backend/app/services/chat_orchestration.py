@@ -435,6 +435,85 @@ _RETRIEVAL_DEGRADED_MODES = ("degraded", "keyword", "stale")
 
 
 
+def _plan_retrieval_query(req, settings, history):
+    """流式 plan 的检索查询（改写 + 结构图上下文）。
+
+    批 2 实时 step 把 web 搜索拆到 plan 前独立执行，预搜与 plan 必须
+    用同一 retrieval_query，故抽为共用 helper（rewrite_query 的模块内
+    import 保持既有 monkeypatch 点）。
+    """
+    from ..services.chat_context import rewrite_query
+
+    question = (req.question or "").strip()
+    retrieval_query, rewritten_query = rewrite_query(
+        question, history, req.clarified_entities, settings=settings
+    )
+    struct_ctx = structure_retrieval_context(req.structure)
+    if struct_ctx:
+        retrieval_query = f"{struct_ctx} {retrieval_query}".strip()
+        rewritten_query = rewritten_query or retrieval_query
+    return retrieval_query, rewritten_query
+
+
+def _prefetch_web_for_stream(req, settings) -> None:
+    """plan 前独立联网搜索（批 2 实时 step）：结果挂 req._web_prefetch。
+
+    只搜不合并——合并仍在 plan 内原位置（连接器证据后）做，sources
+    顺序与 [^n] 同序不变量不变。永不抛：失败降级为 failed meta，
+    plan 合并时原样透传、notices 明示。
+    """
+    from ..services.chat_context import trim_history
+
+    retrieval_query, rewritten_query = _plan_retrieval_query(
+        req, settings, trim_history(req.history)
+    )
+    try:
+        from ..services.chat_web_search import augment_with_web
+
+        hits, meta = augment_with_web(retrieval_query, [], settings=settings)
+    except Exception as exc:  # noqa: BLE001 — 联网是增广，永不阻塞回答
+        logger.debug("chat web search prefetch skipped: %s", exc)
+        hits, meta = [], {
+            "requested": True,
+            "performed": False,
+            "provider": None,
+            "result_count": 0,
+            "cited_count": 0,
+            "cached": False,
+            "date_min": None,
+            "date_max": None,
+            "date_approx": False,
+            "degraded_reason": "failed",
+            "latency_ms": None,
+        }
+    req._web_prefetch = {
+        "hits": hits,
+        "meta": meta,
+        "retrieval_query": retrieval_query,
+        "rewritten_query": rewritten_query,
+    }
+
+
+def _web_step_event(meta) -> dict:
+    """联网搜索收尾 step 事件（title 为前端 i18n phase key 后缀）。"""
+    meta = meta or {}
+    reason = meta.get("degraded_reason")
+    if reason in ("failed", "timeout"):
+        title, status, detail = "web_search_failed", "error", None
+    elif reason in ("empty", "empty_query") or not meta.get("performed"):
+        title, status, detail = "web_search_empty", "done", None
+    else:
+        title, status = "web_search_done", "done"
+        detail = f"{meta.get('provider') or 'web'} · {meta.get('result_count') or 0}"
+    return {
+        "type": "step",
+        "id": "phase:web_search",
+        "title": title,
+        "status": status,
+        "detail": detail,
+    }
+
+
 def _maybe_augment_with_web(req, settings, query, sources):
     """联网批 1 双管线共用接线：请求开关 + 总闸双开才搜。
 
@@ -457,6 +536,15 @@ def _maybe_augment_with_web(req, settings, query, sources):
             "degraded_reason": "disabled",
             "latency_ms": None,
         }
+    prefetch = getattr(req, "_web_prefetch", None)
+    if prefetch is not None:
+        # 批 2：流式已在 plan 前搜完，此处只合并（去重对真实 sources）。
+        from ..services.chat_web_search import merge_prefetched_web
+
+        merged, meta = merge_prefetched_web(
+            sources, prefetch.get("hits") or [], prefetch.get("meta")
+        )
+        return [sanitize_evidence(e) for e in merged], meta
     try:
         from ..services.chat_web_search import augment_with_web
 
@@ -1359,7 +1447,7 @@ def _stream_answer_plan(req: "ChatRequest", settings):
     实测 LLM 精排 30-76s/问，收益边际)。
     """
     from ..services import kb_index  # noqa: F401 (warm imports)
-    from ..services.chat_context import rewrite_query, trim_history
+    from ..services.chat_context import trim_history
     from ..services.chat_clarify import detect_clarification
     from ..services.llm import _chat_prompt
     from ..services.rag import build_store
@@ -1367,13 +1455,16 @@ def _stream_answer_plan(req: "ChatRequest", settings):
     question = (req.question or "").strip()
     history = trim_history(req.history)
 
-    retrieval_query, rewritten_query = rewrite_query(
-        question, history, req.clarified_entities, settings=settings
-    )
-    struct_ctx = structure_retrieval_context(req.structure)
-    if struct_ctx:
-        retrieval_query = f"{struct_ctx} {retrieval_query}".strip()
-        rewritten_query = rewritten_query or retrieval_query
+    # 批 2：web 预搜已算好 retrieval_query 时直接复用，保证搜索与
+    # KB 检索同查询；否则现算（与预搜共用 helper，口径一致）。
+    _prefetch = getattr(req, "_web_prefetch", None)
+    if _prefetch is not None:
+        retrieval_query = _prefetch["retrieval_query"]
+        rewritten_query = _prefetch["rewritten_query"]
+    else:
+        retrieval_query, rewritten_query = _plan_retrieval_query(
+            req, settings, history
+        )
 
     sources = [sanitize_evidence(ev) for ev in req.sources]
     sources, req._deep_notices = _with_deep_evidence(req, retrieval_query, sources)
@@ -1399,7 +1490,8 @@ def _stream_answer_plan(req: "ChatRequest", settings):
             sources = sources + [sanitize_evidence(e) for e in extra]
     except Exception as exc:  # noqa: BLE001
         logger.debug("stream connector enrich skipped: %s", exc)
-    # 联网批 1：与同步同位置接线，web 证据随 sources 进 BM25/rerank，
+    # 联网：与同步同位置合并（批 2 流式为 plan 前预搜、此处合并），
+    # web 证据随 sources 进 BM25/rerank，
     # [^n] 同序不变量（Fix B-Q1）天然保持。
     sources, web_meta = _maybe_augment_with_web(
         req, settings, retrieval_query, sources
@@ -1789,11 +1881,19 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
 
         # P2-3: 后端总 deadline（10 分钟）—— 缓慢但持续的流不会无限占线程
         _deadline = time.monotonic() + 600
+        # 批 2 实时 step：请求开关 + 总闸双开才有 web_search phase。
+        _web_on = bool(
+            getattr(req, "web_search", False)
+            and getattr(settings, "chat_web_search_enabled", False)
+        )
         if not api_key:
             # Running without a key is a supported mode (QUICKSTART: "with no key, everything still runs via the
             # offline rule engine") and POST /api/chat answers it with an excerpt of the loaded sources. The UI only
             # ever streams, so refusing here made that path unreachable from it. Same pipeline, one `done` event.
-            yield _sse({"type": "phase", "phase": "retrieval"})
+            # 无 key 路径不拆预搜（run_chat 内同位置搜索），只报 phase/step。
+            yield _sse(
+                {"type": "phase", "phase": "web_search" if _web_on else "retrieval"}
+            )
             try:
                 resp = await asyncio.to_thread(run_chat, req, None)
             except HTTPException as exc:
@@ -1807,12 +1907,24 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                 },
                 *(payload.get("notices") or []),
             ]
+            if _web_on:
+                yield _sse(_web_step_event(payload.get("web_search")))
             yield _sse({"type": "phase", "phase": "answering"})
             yield _sse({"type": "token", "delta": payload["answer"]})
             yield _sse({"type": "done", **payload})
             return
 
         try:
+            if _web_on:
+                # 批 2：web 搜索拆为 plan 前独立步骤，用户实时看到
+                # 「联网搜索中 → 完成 · n 条」；合并仍在 plan 原位置。
+                yield _sse({"type": "phase", "phase": "web_search"})
+                await asyncio.to_thread(_prefetch_web_for_stream, req, settings)
+                yield _sse(
+                    _web_step_event(
+                        (getattr(req, "_web_prefetch", None) or {}).get("meta")
+                    )
+                )
             yield _sse({"type": "phase", "phase": "retrieval"})
             plan = await asyncio.to_thread(_stream_answer_plan, req, settings)
             question = plan["question"]
@@ -1829,7 +1941,7 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                     "mode": plan.get("mode") or req.mode,
                     # QA-03：精排 applied/backend 可观测。
                     "rerank": plan.get("rerank"),
-                    # 联网批 1：搜索 meta 先行回显（批 2 实时 step 再拆）。
+                    # 联网：搜索 meta 回显（实时 step 已在 plan 前发出）。
                     "web_search": plan.get("web_search"),
                 }
             )

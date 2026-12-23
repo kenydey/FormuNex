@@ -324,6 +324,24 @@ def augment_with_web(
     return merged, meta
 
 
+def merge_prefetched_web(
+    sources: list[Evidence], hits: list[Evidence], meta: dict | None
+) -> tuple[list[Evidence], dict]:
+    """把 plan 前预搜的 hits 并入 sources（批 2 实时 step 拆分）。
+
+    预搜时 sources 尚不存在（KB 检索在 plan 内），去重须在合并时对
+    真实 sources 再做一遍，result_count 语义与 augment_with_web 一致
+    （实际新增条数；全重复标 duplicate）。失败/空 meta 原样透传。
+    """
+    merged, added = _dedupe_append(sources, list(hits or []))
+    out = dict(meta or {})
+    if out.get("performed") and hits:
+        out["result_count"] = added
+        if added == 0 and not out.get("degraded_reason"):
+            out["degraded_reason"] = "duplicate"
+    return merged, out
+
+
 def _log(meta: dict, query: str) -> None:
     logger.info(
         "chat web search: provider=%s count=%s cached=%s degraded=%s "
