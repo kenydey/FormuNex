@@ -14,6 +14,10 @@ export function useStepTitle() {
       case "claims": return t("chat.phase.claims", "核对引用与断言");
       case "chart_vlm": return t("chat.phase.chart_vlm", "图表视觉解读");
       case "pageindex": return t("chat.phase.pageindex", "深度模式：沿目录树逐节阅读（PageIndex）");
+      case "web_search": return t("chat.phase.web_search", "联网搜索中");
+      case "web_search_done": return t("chat.phase.web_search_done", "联网搜索完成");
+      case "web_search_empty": return t("chat.phase.web_search_empty", "联网无结果，已用知识库回答");
+      case "web_search_failed": return t("chat.phase.web_search_failed", "联网搜索失败，已用知识库回答");
       default: return s.title;
     }
   };

@@ -12,6 +12,24 @@ export interface Evidence {
   page?: number | null;
   page_end?: number | null;
   is_seed_corpus?: boolean;
+  /** Publication date (ISO ``YYYY-MM-DD``) when the provider supplied one; web hits may lack it. */
+  pub_date?: string | null;
+  pub_year?: number | null;
+}
+
+/** Per-turn web-search outcome (backend ``chat_web_search`` meta; null when not requested). */
+export interface WebSearchMeta {
+  requested: boolean;
+  performed: boolean;
+  provider?: string | null;
+  result_count: number;
+  cited_count?: number;
+  cached?: boolean;
+  date_min?: string | null;
+  date_max?: string | null;
+  date_approx?: boolean;
+  degraded_reason?: string | null;
+  latency_ms?: number | null;
 }
 
 export interface ChatNotice { code: string; message: string }
@@ -47,12 +65,13 @@ export interface ChatDone {
   notices?: ChatNotice[] | null;
   mcp_permission_required?: McpPermission | null;
   data_sources?: string[] | null;
+  web_search?: WebSearchMeta | null;
 }
 
 /** Frames of POST /api/chat/stream, plus ``step`` frames the page emits itself (deep-mode PageIndex pre-pass). */
 export type ChatStreamEvent =
   | { type: "phase"; phase: string }
-  | { type: "meta"; kb_used: number; rewritten_query?: string | null; source_count?: number; mode?: string }
+  | { type: "meta"; kb_used: number; rewritten_query?: string | null; source_count?: number; mode?: string; web_search?: WebSearchMeta | null }
   | { type: "tool_start"; name: string; args?: Record<string, unknown>; label?: string }
   | { type: "tool_result"; name: string; ok: boolean; summary?: string }
   | { type: "token"; delta: string }
@@ -77,6 +96,7 @@ export interface ChatMessage {
   clarification?: ClarificationOption | null;
   evidenceProvenance?: EvidenceProvenance | null;
   notices?: ChatNotice[] | null;
+  webSearch?: WebSearchMeta | null;
   mcpPermission?: McpPermission | null;
   error?: string | null;
 }

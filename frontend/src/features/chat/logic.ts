@@ -1,6 +1,6 @@
 /** Pure helpers of the Q&A chat and the shell banners (unit-tested in logic.test.ts). */
 import type { ThinkingStep } from "@/api/stream";
-import type { ChatMessage, ChatStreamEvent, Evidence, PlatformHealth } from "./types";
+import type { ChatMessage, ChatStreamEvent, Evidence, PlatformHealth, WebSearchMeta } from "./types";
 
 // ── Citations ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -11,6 +11,39 @@ export interface CitationAnchor {
   url?: string;
   page?: number | null;
   sourceId?: string | null;
+  /** Raw backend ``Evidence.source`` (``kb`` / ``Tavily`` / ``SerpAPI (web)`` …). */
+  source?: string;
+  /** True for generic web-search hits (see ``isWebEvidence``). */
+  web?: boolean;
+  /** Hostname of the web hit (``www.`` stripped), when it has a URL. */
+  domain?: string | null;
+  /** ISO publication date when known; null renders as 日期未知 for web hits. */
+  pubDate?: string | null;
+}
+
+const WEB_SOURCE_MARKERS = ["tavily", "duckduckgo", "duck", "internet", "(web)"];
+
+/**
+ * Generic web-search evidence — same criterion as backend
+ * ``chat_web_search.is_web_evidence`` (substring markers on ``source``,
+ * CNIPA (web) exempt: patent content, not a web page). SerpAPI Scholar /
+ * Patents carry no ``(web)`` marker and stay non-web.
+ */
+export function isWebEvidence(ev: Pick<Evidence, "source">): boolean {
+  const src = (ev.source || "").toLowerCase();
+  if (src.includes("cnipa")) return false;
+  return WEB_SOURCE_MARKERS.some((m) => src.includes(m));
+}
+
+/** Hostname behind a web hit URL/identifier (null when unparsable). */
+export function webDomain(ev: Pick<Evidence, "url" | "identifier">): string | null {
+  const raw = ev.url || (ev.identifier?.startsWith("http") ? ev.identifier : "");
+  if (!raw) return null;
+  try {
+    return new URL(raw).hostname.replace(/^www\./, "") || null;
+  } catch {
+    return null;
+  }
 }
 
 export interface FootnoteEntry { id: string; content: string; anchor?: CitationAnchor }
@@ -40,7 +73,8 @@ export function evidenceToAnchors(citations?: Evidence[] | null): CitationAnchor
     const id = String(i + 1);
     const url = c.url || (c.identifier?.startsWith("http") ? c.identifier : undefined);
     return { id, title: c.title || c.identifier || c.source || `#${id}`, snippet: c.snippet || "", url: url || undefined,
-      page: c.page ?? null, sourceId: kbSourceId(c) };
+      page: c.page ?? null, sourceId: kbSourceId(c), source: c.source, web: isWebEvidence(c),
+      domain: webDomain(c), pubDate: c.pub_date ?? null };
   });
 }
 
@@ -195,8 +229,33 @@ function upsert(steps: ThinkingStep[], step: ThinkingStep): ThinkingStep[] {
 }
 
 /**
+ * Final title/status/detail of the ``phase:web_search`` step from the turn's
+ * web meta (performed / empty / failed); null when web search was not
+ * requested or the deployment gate is off (no step, no noise). The backend
+ * emits the same step live before the plan; meta/done re-apply it so the
+ * count shown is the final merged ``result_count``.
+ */
+export function webStepFromMeta(meta: WebSearchMeta | null | undefined):
+  { title: string; status: "done" | "error"; detail?: string } | null {
+  if (!meta?.requested || meta.degraded_reason === "disabled") return null;
+  if (meta.degraded_reason === "failed" || meta.degraded_reason === "timeout") {
+    return { title: "web_search_failed", status: "error" };
+  }
+  if (meta.degraded_reason === "empty" || meta.degraded_reason === "empty_query" || !meta.performed) {
+    return { title: "web_search_empty", status: "done" };
+  }
+  return { title: "web_search_done", status: "done", detail: `${meta.provider || "web"} · ${meta.result_count ?? 0}` };
+}
+
+function applyWebMeta(steps: ThinkingStep[], meta: WebSearchMeta | null | undefined): ThinkingStep[] {
+  const step = webStepFromMeta(meta);
+  if (!step) return steps;
+  return upsert(steps, { id: "phase:web_search", kind: "stage", ...step });
+}
+
+/**
  * Apply one SSE frame to the streaming assistant message. Steps hold phase ids as titles (``retrieval``, ``tools``,
- * ``answering``, ``claims``) — the UI translates them — and tool labels for tool calls.
+ * ``answering``, ``claims``, ``web_search``) — the UI translates them — and tool labels for tool calls.
  */
 export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage {
   const steps = m.steps ?? [];
@@ -206,7 +265,8 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
       return { ...m, phase: ev.phase, toolStatus: ev.phase === "answering" || ev.phase === "claims" ? null : m.toolStatus, steps: next };
     }
     case "meta":
-      return { ...m, kbChunksUsed: ev.kb_used, sourceCount: ev.source_count, rewrittenQuery: ev.rewritten_query ?? null };
+      return { ...m, kbChunksUsed: ev.kb_used, sourceCount: ev.source_count, rewrittenQuery: ev.rewritten_query ?? null,
+        webSearch: ev.web_search ?? m.webSearch ?? null, steps: applyWebMeta(steps, ev.web_search) };
     case "tool_start": {
       const id = `tool:${ev.name}:${steps.filter((s) => s.kind === "tool").length}`;
       return { ...m, phase: "tools", toolStatus: ev.label || ev.name,
@@ -236,7 +296,7 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
         streaming: false,
         phase: undefined,
         toolStatus: null,
-        steps: closeRunning(steps, "done"),
+        steps: closeRunning(applyWebMeta(steps, ev.web_search), "done"),
         citations: ev.citations ?? [],
         kbChunksUsed: ev.kb_chunks_used ?? m.kbChunksUsed ?? 0,
         rewrittenQuery: ev.rewritten_query ?? m.rewrittenQuery ?? null,
@@ -245,6 +305,7 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
         clarification: ev.clarification && typeof ev.clarification === "object" ? ev.clarification : null,
         evidenceProvenance: ev.evidence_provenance && typeof ev.evidence_provenance === "object" ? ev.evidence_provenance : null,
         notices: Array.isArray(ev.notices) ? ev.notices : null,
+        webSearch: ev.web_search ?? m.webSearch ?? null,
         mcpPermission: perm?.server_id && perm.tool_name ? perm : null,
       };
     }
