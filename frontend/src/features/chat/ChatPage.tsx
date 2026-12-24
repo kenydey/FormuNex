@@ -19,9 +19,11 @@ import { ChatComposerPlus, TokenPicker, filterSkills, useSkills, type ComposerSe
 import { RagPrewarmBar, WikiChatModeSelector } from "./ChatToolbar";
 import { ReviewerCard } from "./Reviewer";
 import { RelatedWikiList, SaveWikiDraftButton } from "@/features/wiki";
+import { useEnvFlag } from "@/features/settings/useEnvFlag";
 import { ThinkingTimeline, useStepTitle } from "./ThinkingTimeline";
 import {
-  applyChatEvent, historyForRequest, kbSourceId, newId, restoreHistory, serializeHistory, sessionTitle, trailingToken,
+  applyChatEvent, historyForRequest, isWebEvidence, kbSourceId, newId, restoreHistory, serializeHistory, sessionTitle,
+  trailingToken, webDomain,
 } from "./logic";
 import type { ChatMessage, ChatStreamEvent, Evidence, SessionInfo, StructureResult } from "./types";
 
@@ -37,10 +39,14 @@ function CitationChips({ citations }: { citations: Evidence[] }) {
     <Space size={[4, 4]} wrap style={{ marginTop: 8 }} data-testid="citation-chips">
       {citations.map((c, i) => {
         const sid = kbSourceId(c);
+        const web = isWebEvidence(c);
         const page = c.page != null ? (c.page_end && c.page_end > c.page ? `pp.${c.page}–${c.page_end}` : `p.${c.page}`) : null;
-        const label = <><b>[{i + 1}]</b> {(c.title || c.identifier).slice(0, 40)}{page ? ` · ${page}` : ""}</>;
-        const tip = <div><div>{c.title}</div><div style={{ opacity: 0.75 }}>{c.snippet.slice(0, 240)}</div></div>;
-        const tag = <Tag color={c.is_seed_corpus ? "warning" : undefined}>{label}</Tag>;
+        const webMark = web ? ` · ${t("chat.web_search.tag", "网页")} · ${c.pub_date ?? t("chat.web_search.date_unknown", "日期未知")}` : "";
+        const label = <><b>[{i + 1}]</b> {(c.title || c.identifier).slice(0, 40)}{page ? ` · ${page}` : ""}{webMark}</>;
+        const tip = <div><div>{c.title}</div>
+          {web && <div style={{ opacity: 0.75 }}>{c.source}{webDomain(c) ? ` · ${webDomain(c)}` : ""} · {c.pub_date ?? t("chat.web_search.date_unknown", "日期未知")}</div>}
+          <div style={{ opacity: 0.75 }}>{c.snippet.slice(0, 240)}</div></div>;
+        const tag = <Tag color={c.is_seed_corpus ? "warning" : web ? "geekblue" : undefined}>{label}</Tag>;
         return (
           <Tooltip key={`${c.identifier}-${i}`} title={tip}>
             {sid ? <Link to={sourceHref(sid, c.page)}>{tag}</Link>
@@ -97,10 +103,36 @@ function AssistantBody({ m, question, busy, projectId, onClarify }: {
       {m.steps && m.steps.length > 0 && <ThinkingTimeline steps={m.steps} />}
       {m.content ? <CitationAnswer content={m.content} citations={m.citations} /> : null}
       {m.error && <Alert type="error" showIcon message={m.error} style={{ marginTop: 8 }} />}
-      {m.notices?.map((n, j) => <Alert key={`${n.code}-${j}`} type="warning" showIcon message={n.message} style={{ marginTop: 6 }} data-testid="chat-notice" />)}
+      {m.notices?.map((n, j) => {
+        // 联网三态：performed 是状态行（info 小字），empty/failed 是降级警告；
+        // 文案按 meta 本地化组装，无 meta 时回退后端 message。
+        if (n.code === "web_search_performed") {
+          const meta = m.webSearch;
+          const dates = meta?.date_min && meta?.date_max && meta.date_min !== meta.date_max
+            ? t("chat.web_search.performed_dates_range", "，日期 {{min}} 至 {{max}}", { min: meta.date_min, max: meta.date_max })
+            : meta?.date_min
+              ? t("chat.web_search.performed_dates_one", "，日期 {{date}}", { date: meta.date_min })
+              : t("chat.web_search.performed_dates_unknown", "，日期未知");
+          const text = meta
+            ? t("chat.web_search.performed", "本轮已联网搜索（{{provider}}，{{n}} 条{{dates}}）",
+                { provider: meta.provider ?? "web", n: meta.result_count ?? 0, dates })
+            : n.message;
+          return <div key={`${n.code}-${j}`} data-testid="chat-web-status" style={{ marginTop: 6 }}>
+            <Typography.Text type="secondary">{text}</Typography.Text></div>;
+        }
+        const message = n.code === "web_search_empty"
+          ? t("chat.web_search.empty", "联网未找到相关结果，本轮仅用知识库回答")
+          : n.code === "web_search_failed"
+            ? t("chat.web_search.failed", "联网搜索失败，本轮仅用知识库回答")
+            : n.message;
+        return <Alert key={`${n.code}-${j}`} type="warning" showIcon message={message} style={{ marginTop: 6 }} data-testid="chat-notice" />;
+      })}
       <Space size={[4, 4]} wrap style={{ marginTop: 6 }}>
         {(m.kbChunksUsed ?? 0) > 0 && <Tooltip title={t("chat.kb_tip", "本回答额外融合了持久知识库中的全文片段")}>
           <Tag color="green">{t("chat.kb_used", "知识库 ×{{n}}", { n: m.kbChunksUsed })}</Tag></Tooltip>}
+        {m.webSearch?.performed && <Tag color="geekblue" data-testid="chat-web-search-meta">
+          {t("chat.web_search.meta_tag", "联网 · {{provider}} · {{n}} 条",
+            { provider: m.webSearch.provider ?? "web", n: m.webSearch.result_count ?? 0 })}</Tag>}
         {m.rewrittenQuery && m.rewrittenQuery !== question && <Tooltip title={m.rewrittenQuery}>
           <Tag>{t("chat.rewritten", "检索改写")}</Tag></Tooltip>}
         {av && <Tag data-testid="chat-evidence-provenance"
@@ -153,6 +185,10 @@ export default function ChatPage() {
   const [draft, setDraft] = useState("");
   const [sel, setSel] = useState<ComposerSelection>({ mode: "chat", skills: [], connectors: [], mcpServers: [] });
   const [deep, setDeep] = useState(false);
+  // 联网搜索：总闸（env flag，默认关）决定滑块是否渲染；用户开关默认关、
+  // 会话级记忆（随 session context 存取），新会话不继承。
+  const webGate = useEnvFlag("chat_web_search_enabled", false);
+  const [webSearch, setWebSearch] = useState(false);
   const [refs, setRefs] = useState<PickItem[]>([]);
   const [structure, setStructure] = useState<StructureResult | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -169,7 +205,8 @@ export default function ChatPage() {
   // Open the session named in the URL (unless it is the one this page just created / is showing).
   const load = useQuery({
     queryKey: ["chat", "session", routeSession], enabled: !!routeSession && routeSession !== loadedRef.current, gcTime: 0,
-    queryFn: () => call<{ history: unknown[] }>("GET", `/api/session/load/${encodeURIComponent(routeSession!)}`),
+    queryFn: () => call<{ history: unknown[]; context?: { web_search?: boolean } | null }>(
+      "GET", `/api/session/load/${encodeURIComponent(routeSession!)}`),
   });
   useEffect(() => {
     if (!routeSession) {
@@ -177,6 +214,7 @@ export default function ChatPage() {
         loadedRef.current = null;
         setSessionId(null);
         setMessages(() => []);
+        setWebSearch(false);
       }
       return;
     }
@@ -184,6 +222,7 @@ export default function ChatPage() {
       loadedRef.current = routeSession;
       setSessionId(routeSession);
       setMessages(() => restoreHistory(load.data.history));
+      setWebSearch(load.data.context?.web_search === true);
     }
   }, [routeSession, load.data, busy, setMessages]);
 
@@ -217,14 +256,14 @@ export default function ChatPage() {
     if (!msgs.some((m) => !m.streaming && m.content)) return;
     try {
       await call("POST", "/api/session/save", { session_id: id, history: serializeHistory(msgs), ttl_seconds: SESSION_TTL,
-        project_id: projectId ?? undefined, title: sessionTitle(msgs) });
+        project_id: projectId ?? undefined, title: sessionTitle(msgs), context: { web_search: webSearch } });
       loadedRef.current = id;
       if (routeSession !== id) navigate(`/knowledge/chat/${encodeURIComponent(id)}`, { replace: true });
       void qc.invalidateQueries({ queryKey: ["chat", "sessions"] });
     } catch (e) {
       message.warning(t("chat.save_failed", "会话保存失败：{{e}}", { e: errorText(e) }));
     }
-  }, [projectId, routeSession, navigate, qc, message, t]);
+  }, [projectId, routeSession, navigate, qc, message, t, webSearch]);
 
   const approveMcp = useCallback((perm: NonNullable<ChatMessage["mcpPermission"]>, sid: string, msgId: string) => {
     modal.confirm({
@@ -258,7 +297,8 @@ export default function ChatPage() {
     try {
       await postSse<ChatStreamEvent>("/api/chat/stream", {
         // 深度模式: the backend runs PageIndex navigation first and reports a notice if it falls back.
-        question: q, sources: [], deep, project_id: projectId ?? undefined, history,
+        question: q, sources: [], deep, web_search: webGate && webSearch,
+        project_id: projectId ?? undefined, history,
         mode: sel.mode, selected_skills: sel.skills, selected_connectors: sel.connectors, selected_mcp_servers: sel.mcpServers,
         ref_doc_ids: refs.map((r) => r.id), attachment_source_ids: refs.map((r) => r.id),
         chat_session_id: sid, structure: structure ?? undefined, clarified_entities: opts.clarifiedEntities ?? [],
@@ -282,7 +322,7 @@ export default function ChatPage() {
       if (done.mcpPermission) approveMcp(done.mcpPermission, sid, assistantId);
       await persist(sid);
     }
-  }, [busy, sessionId, deep, projectId, sel, refs, structure, t, setMessages, persist, approveMcp]);
+  }, [busy, sessionId, deep, webGate, webSearch, projectId, sel, refs, structure, t, setMessages, persist, approveMcp]);
 
   const submit = () => {
     if (slashItems?.length) return pickSlash(slashItems[0]);
@@ -298,6 +338,7 @@ export default function ChatPage() {
     setSessionId(null);
     setMessages(() => []);
     setRefs([]);
+    setWebSearch(false);
     navigate("/knowledge/chat");
   };
 
@@ -403,6 +444,8 @@ export default function ChatPage() {
             {sel.connectors.map((id) => <Tag key={`c-${id}`} color="green" closable onClose={() => setSel({ ...sel, connectors: sel.connectors.filter((x) => x !== id) })}>{id}</Tag>)}
             {sel.mcpServers.map((id) => <Tag key={`m-${id}`} color="purple" closable onClose={() => setSel({ ...sel, mcpServers: sel.mcpServers.filter((x) => x !== id) })}>mcp:{id}</Tag>)}
             {refs.map((r) => <Tag key={`r-${r.id}`} color="cyan" closable onClose={() => setRefs(refs.filter((x) => x.id !== r.id))}>@{r.label.slice(0, 30)}</Tag>)}
+            {webGate && webSearch && <Tag color="geekblue" closable onClose={() => setWebSearch(false)} data-testid="chat-web-search-chip">
+              {t("chat.web_search.chip", "联网开")}</Tag>}
           </Space>
           <div style={{ position: "relative", marginTop: 8 }}>
             {slashItems && <TokenPicker title={t("chat.picker.skills", "/ 技能")} items={slashItems} loading={skills.isLoading}
@@ -439,6 +482,12 @@ export default function ChatPage() {
             <Tooltip title={t("chat.deep.tip", "先用 PageIndex 沿长文档目录树逐节阅读（实施例 / 配方表 ↔ 性能表跨页关联），再把读到的章节作为证据交给问答")}>
               <Space size={4}><Switch size="small" checked={deep} onChange={setDeep} data-testid="chat-deep" />{t("chat.deep", "深度模式")}</Space>
             </Tooltip>
+            {webGate && (
+              <Tooltip title={t("chat.web_search.tip", "开启后本会话每轮先联网搜索再回答，引用将标注来源与日期；关闭则只用知识库")}>
+                <Space size={4}><Switch size="small" checked={webSearch} onChange={setWebSearch} data-testid="chat-web-search" />
+                  {t("chat.web_search", "联网搜索")}</Space>
+              </Tooltip>
+            )}
             <Link to="/knowledge/reviews">{t("chat.review.all", "全部证据审计")}</Link>
           </Space>
           </div>

@@ -1742,6 +1742,19 @@ def _build_context(evidence: list[Evidence], *, max_chars: int | None = None) ->
             continue
         _n += 1
         is_wiki = (e.source or "") == "wiki" or (e.identifier or "").startswith("wiki:")
+        # 联网批 1：web 证据分级标记（provider + 日期 + 未经全文核验），
+        # KB/wiki 行格式不变（防回归）。
+        from .chat_web_search import is_web_evidence
+
+        if is_web_evidence(e):
+            date_label = e.pub_date or "日期未知"
+            line = (
+                f"[^{_n}] [网页 · {e.source} · {date_label} · 未经全文核验] "
+                f"{e.title}: {snippet}"
+            )
+            if not _append(raw_parts, line):
+                break
+            continue
         tag = "Wiki编译结论" if is_wiki else "原始摘录"
         # P1 #16: page/paragraph anchors aligned with CitationAnchor.to_citation_text.
         loc_bits: list[str] = []
@@ -1861,6 +1874,23 @@ def _chat_prompt(
             "When both Wiki compiled memory and Raw excerpts are present, treat Wiki as "
             "secondary synthesis; prefer Raw excerpts for factual claims and citations.\n"
         )
+    # 联网批 1：仅当证据含 web 条目时注入三条约束，纯 KB prompt 字节不变。
+    web_guidance = ""
+    try:
+        from .chat_web_search import is_web_evidence
+
+        if any(is_web_evidence(e) for e in evidence):
+            web_guidance = (
+                "Web evidence rules: sources marked [网页 · provider · date · "
+                "未经全文核验] are web snippets, not full text. (1) State the "
+                "date when relying on them (or say 日期不明 when marked 日期未知). "
+                "(2) Never infer details beyond what the snippet states. "
+                "(3) When web snippets conflict with KB/literature sources, "
+                "name the conflict and prefer the KB/literature source; use "
+                "web only as a timeliness supplement.\n"
+            )
+    except Exception:
+        web_guidance = ""
     return (
         f"You are a formulation chemist. Answer the question using ONLY the provided sources. "
         f"Cite sources with Markdown footnotes [^1], [^2], etc. (same contract as "
@@ -1877,6 +1907,7 @@ def _chat_prompt(
         f"must NOT carry [^n] literature footnotes — attribute them as '据实验数据库'. "
         f"[^n] footnotes are for literature evidence only.\n"
         f"{wiki_guidance}"
+        f"{web_guidance}"
         f"Chemistry notation rules: keep reaction equations as LaTeX inside $$…$$; "
         f"keep molecular formulas as plain text with digits (Zn3(PO4)2); when giving a "
         f"molecular structure, put its SMILES in a fenced code block tagged `smiles`; "

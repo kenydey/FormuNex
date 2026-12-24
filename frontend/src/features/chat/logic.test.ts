@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  acceptedTaskId, applyChatEvent, degradedReasons, evidenceToAnchors, historyForRequest, infraState, kbSourceId, maskCitationMarkers, taskIdFrom503Error,
-  parseFootnotes, PH_CLOSE, PH_OPEN, progressPct, restoreHistory, splitCitationMarkdown, trailingToken,
+  acceptedTaskId, applyChatEvent, degradedReasons, evidenceToAnchors, historyForRequest, infraState, isWebEvidence, kbSourceId,
+  maskCitationMarkers, taskIdFrom503Error, parseFootnotes, PH_CLOSE, PH_OPEN, progressPct, restoreHistory, splitCitationMarkdown,
+  trailingToken, webDomain, webStepFromMeta,
 } from "./logic";
 import type { ChatMessage, ChatStreamEvent } from "./types";
 
@@ -113,5 +114,68 @@ describe("deep mode evidence", () => {
     expect(taskIdFrom503Error({ status: 500, taskId: "t9" })).toBeNull();
     expect(taskIdFrom503Error({ status: 503, taskId: "" })).toBeNull();
     expect(taskIdFrom503Error(null)).toBeNull();
+  });
+});
+
+describe("web search (batch 2)", () => {
+  it("classifies web evidence with the backend criterion (CNIPA exempt)", () => {
+    expect(isWebEvidence({ source: "Tavily" })).toBe(true);
+    expect(isWebEvidence({ source: "SerpAPI (web)" })).toBe(true);
+    expect(isWebEvidence({ source: "DuckDuckGo" })).toBe(true);
+    expect(isWebEvidence({ source: "Internet" })).toBe(true);
+    expect(isWebEvidence({ source: "CNIPA (web)" })).toBe(false);
+    expect(isWebEvidence({ source: "SerpAPI Scholar" })).toBe(false);
+    expect(isWebEvidence({ source: "kb" })).toBe(false);
+    expect(isWebEvidence({ source: "" })).toBe(false);
+  });
+
+  it("extracts the domain and carries date/source into anchors", () => {
+    expect(webDomain({ url: "https://www.example.com/a?x=1", identifier: "" })).toBe("example.com");
+    expect(webDomain({ url: null, identifier: "https://news.example.org/b" })).toBe("news.example.org");
+    expect(webDomain({ url: null, identifier: "kb:1#c0" })).toBeNull();
+    const [a] = evidenceToAnchors([{ source: "Tavily", identifier: "https://www.example.com/a", title: "T",
+      snippet: "s", relevance: 0.9, pub_date: "2026-12-20" }]);
+    expect(a.web).toBe(true);
+    expect(a.domain).toBe("example.com");
+    expect(a.pubDate).toBe("2026-12-20");
+    expect(a.source).toBe("Tavily");
+  });
+
+  it("maps web meta to the three step states", () => {
+    expect(webStepFromMeta(null)).toBeNull();
+    expect(webStepFromMeta({ requested: true, performed: false, result_count: 0, degraded_reason: "disabled" })).toBeNull();
+    expect(webStepFromMeta({ requested: true, performed: true, provider: "Tavily", result_count: 5 }))
+      .toEqual({ title: "web_search_done", status: "done", detail: "Tavily · 5" });
+    expect(webStepFromMeta({ requested: true, performed: true, result_count: 0, degraded_reason: "empty" })?.title)
+      .toBe("web_search_empty");
+    expect(webStepFromMeta({ requested: true, performed: false, result_count: 0, degraded_reason: "timeout" }))
+      .toEqual({ title: "web_search_failed", status: "error" });
+  });
+
+  it("tracks the live web step through phase/step/meta/done", () => {
+    const start: ChatMessage = { id: "a", role: "assistant", content: "", streaming: true, steps: [] };
+    const meta = { requested: true, performed: true, provider: "Tavily", result_count: 4, cited_count: 1,
+      date_min: "2026-12-20", date_max: "2026-12-20" };
+    const m = ([
+      { type: "phase", phase: "web_search" },
+      { type: "step", id: "phase:web_search", title: "web_search_done", status: "done", detail: "Tavily · 5" },
+      { type: "phase", phase: "retrieval" },
+      { type: "meta", kb_used: 1, web_search: meta },
+      { type: "token", delta: "答" },
+      { type: "done", answer: "答 [^1]", citations: [], web_search: meta,
+        notices: [{ code: "web_search_performed", message: "x" }] },
+    ] as ChatStreamEvent[]).reduce(applyChatEvent, start);
+    expect(m.webSearch?.provider).toBe("Tavily");
+    // meta/done 以最终合并条数（4）覆盖预搜 step 的搜到条数（5）。
+    expect(m.steps?.find((x) => x.id === "phase:web_search"))
+      .toMatchObject({ title: "web_search_done", status: "done", detail: "Tavily · 4" });
+    expect(m.steps?.map((x) => x.title)).toEqual(["web_search_done", "retrieval", "answering"]);
+  });
+
+  it("shows the empty state from meta alone (no live step)", () => {
+    const start: ChatMessage = { id: "a", role: "assistant", content: "", streaming: true, steps: [] };
+    const m = applyChatEvent(start, { type: "meta", kb_used: 0,
+      web_search: { requested: true, performed: true, result_count: 0, degraded_reason: "empty" } });
+    expect(m.steps?.[0]).toMatchObject({ id: "phase:web_search", title: "web_search_empty", status: "done" });
   });
 });

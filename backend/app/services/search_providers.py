@@ -801,8 +801,13 @@ def search_tavily(
             resp.raise_for_status()
             payload = resp.json()
         results = payload.get("results") or []
+        from .chat_web_search import parse_pub_date
+
         out: list[Evidence] = []
         for i, r in enumerate(results[offset : offset + limit]):
+            # 日期回填（联网批 1 / G2）：published_date 在 news topic 稳定
+            # 返回、general 可能缺失；缺失保持 None，不编造。
+            pub_date, _approx = parse_pub_date(r.get("published_date"))
             out.append(
                 Evidence(
                     source="Tavily",
@@ -810,6 +815,8 @@ def search_tavily(
                     title=r.get("title") or "Untitled",
                     snippet=(r.get("content") or "")[:600],
                     relevance=_ranked(i, offset),
+                    pub_date=pub_date,
+                    pub_year=int(pub_date[:4]) if pub_date else None,
                 )
             )
         record_provider_success("tavily", _t0)
@@ -843,24 +850,33 @@ def search_serpapi_web(
     _t0 = time.monotonic()
     try:
         items = _serpapi_items("google", q, key, limit, offset)
-        out = [
-            Evidence(
-                # "(web)" is load-bearing, following the existing `CNIPA (web)`
-                # convention: a bare "SerpAPI" is already classified as
-                # patent/literature (SerpAPI also backs scholar and patent
-                # search), and `_is_patent_or_literature` returns False for
-                # anything `_is_weblike` claims first. Without the suffix these
-                # general-web hits would be treated as authoritative literature
-                # and skip web-specific near-dup filtering.
-                source="SerpAPI (web)",
-                identifier=r.get("link") or "",
-                title=r.get("title") or "Untitled",
-                snippet=(r.get("snippet") or "")[:600],
-                relevance=_ranked(i, offset),
+        from .chat_web_search import parse_pub_date
+
+        out = []
+        for i, r in enumerate(items):
+            if not r.get("link"):
+                continue
+            # 日期回填（联网批 1 / G2）：organic_results[].date 可能是相对
+            # 日期（"3 days ago"），按抓取日换算为 ISO；缺失保持 None。
+            pub_date, _approx = parse_pub_date(r.get("date"))
+            out.append(
+                Evidence(
+                    # "(web)" is load-bearing, following the existing `CNIPA (web)`
+                    # convention: a bare "SerpAPI" is already classified as
+                    # patent/literature (SerpAPI also backs scholar and patent
+                    # search), and `_is_patent_or_literature` returns False for
+                    # anything `_is_weblike` claims first. Without the suffix these
+                    # general-web hits would be treated as authoritative literature
+                    # and skip web-specific near-dup filtering.
+                    source="SerpAPI (web)",
+                    identifier=r.get("link") or "",
+                    title=r.get("title") or "Untitled",
+                    snippet=(r.get("snippet") or "")[:600],
+                    relevance=_ranked(i, offset),
+                    pub_date=pub_date,
+                    pub_year=int(pub_date[:4]) if pub_date else None,
+                )
             )
-            for i, r in enumerate(items)
-            if r.get("link")
-        ]
         record_provider_success("serpapi_web", _t0)
         return out
     except Exception as exc:

@@ -45,12 +45,31 @@ export function CitationAnswer({ content, citations }: { content: string; citati
         <Space direction="vertical" size={6} style={{ width: "100%", marginTop: 8 }} data-testid="citation-footnotes">
           <Typography.Text type="secondary">{t("chat.footnotes", "引用脚注")}</Typography.Text>
           {footnotes.map((f) => (
-            <Card key={f.id} id={`fn-${f.id}`} size="small"
+            <Card key={f.id} id={`fn-${f.id}`} size="small" data-testid={`citation-card-${f.id}`}
               style={{ background: hl === f.id ? token.colorPrimaryBg : undefined, transition: "background .3s" }}
               onMouseEnter={() => setHl(f.id)} onMouseLeave={() => setHl(null)}>
               <Space size={6} wrap>
                 <Tag color="blue">[{f.id}]</Tag>
-                {f.anchor && <Typography.Text strong>{f.anchor.title}</Typography.Text>}
+                {f.anchor?.web
+                  ? <Tag color="geekblue" data-testid={`citation-web-tag-${f.id}`}>
+                      {t("chat.web_search.tag", "网页")}{f.anchor.source ? ` · ${f.anchor.source}` : ""}
+                    </Tag>
+                  : f.anchor?.source && (
+                    <Tag color={f.anchor.source === "kb" || f.anchor.source === "kb_pageindex" || f.anchor.source === "wiki" ? "green" : undefined}>
+                      {f.anchor.source === "kb" || f.anchor.source === "kb_pageindex"
+                        ? t("chat.web_search.kb_tag", "知识库")
+                        : f.anchor.source === "wiki" ? "Wiki" : f.anchor.source}
+                    </Tag>
+                  )}
+                {f.anchor && (f.anchor.web && f.anchor.url
+                  ? <Typography.Link strong href={f.anchor.url} target="_blank" rel="noopener noreferrer">{f.anchor.title}</Typography.Link>
+                  : <Typography.Text strong>{f.anchor.title}</Typography.Text>)}
+                {f.anchor?.web && f.anchor.domain && (
+                  <Typography.Text type="secondary" data-testid={`citation-web-domain-${f.id}`}>{f.anchor.domain}</Typography.Text>
+                )}
+                {f.anchor?.web && (f.anchor.pubDate
+                  ? <Tag color="cyan" data-testid={`citation-web-date-${f.id}`}>{f.anchor.pubDate}</Tag>
+                  : <Tag data-testid={`citation-web-date-${f.id}`}>{t("chat.web_search.date_unknown", "日期未知")}</Tag>)}
                 {f.anchor?.page != null && (f.anchor.sourceId
                   ? <Link to={sourceHref(f.anchor.sourceId, f.anchor.page)} data-testid={`citation-page-jump-${f.id}`}>
                       <Tag color="processing">p.{f.anchor.page}</Tag>

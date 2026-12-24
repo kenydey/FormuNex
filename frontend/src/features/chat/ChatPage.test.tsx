@@ -11,7 +11,9 @@ vi.mock("@/app/session", () => ({ useSession: () => ({ can: () => true }) }));
 vi.mock("@/api/stream", () => ({ postSse: (...a: unknown[]) => postSse(...a) }));
 vi.mock("@/shared/Markdown", () => ({ Markdown: ({ content }: { content: string }) => <div>{content}</div> }));
 
+import "@/app/i18n";
 import ChatPage from "./ChatPage";
+import { CitationAnswer } from "./CitationAnswer";
 import { ErrorBoundary } from "./ErrorBoundary";
 
 function wrap(ui: React.ReactNode, path = "/knowledge/chat") {
@@ -30,7 +32,12 @@ function wrap(ui: React.ReactNode, path = "/knowledge/chat") {
   );
 }
 
+let webGateOn = false;
+let sessionContext: { web_search?: boolean } | null = null;
+
 beforeEach(() => {
+  webGateOn = false;
+  sessionContext = null;
   call.mockReset();
   postSse.mockReset();
   call.mockImplementation(async (method: string, path: string) => {
@@ -38,6 +45,14 @@ beforeEach(() => {
     if (path === "/api/skills") return { skills: [{ id: "summarize", kind: "chat_skill", title: "总结", summary: "", icon: "", enabled: true }] };
     if (path === "/api/kb/sources") return { sources: [] };
     if (path === "/api/session/save") return { ok: "1" };
+    if (path === "/api/settings/env-flags") return { flags: [
+      { attr: "chat_web_search_enabled", value: webGateOn },
+      { attr: "chat_composer_plus_enabled", value: true },
+    ] };
+    if (path.startsWith("/api/session/load/")) return {
+      history: [{ id: "u1", role: "user", content: "旧问题" }, { id: "a1", role: "assistant", content: "旧回答" }],
+      context: sessionContext,
+    };
     if (path.startsWith("/api/settings/wiki-chat-mode") || path.startsWith("/api/research/rag")) throw new Error("n/a");
     throw new Error(`unexpected ${method} ${path}`);
   });
@@ -82,5 +97,92 @@ describe("ErrorBoundary", () => {
     render(<ErrorBoundary><Boom /></ErrorBoundary>);
     expect(screen.getByText("kaboom")).toBeInTheDocument();
     expect(screen.getByText("界面发生错误")).toBeInTheDocument();
+  });
+});
+
+describe("ChatPage web search (batch 2)", () => {
+  it("hides the slider while the deployment gate is off", async () => {
+    wrap(<ChatPage />);
+    expect(await screen.findByText("旧会话")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-deep")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-web-search")).not.toBeInTheDocument();
+  });
+
+  it("renders the slider default-off, sends web_search, and shows status + web citation", async () => {
+    webGateOn = true;
+    const meta = { requested: true, performed: true, provider: "Tavily", result_count: 1, cited_count: 1,
+      date_min: "2026-12-20", date_max: "2026-12-20" };
+    postSse.mockImplementation(async (_p: string, body: { web_search: boolean }, onEvent: (e: unknown) => void) => {
+      expect(body.web_search).toBe(true);
+      onEvent({ type: "phase", phase: "web_search" });
+      onEvent({ type: "step", id: "phase:web_search", title: "web_search_done", status: "done", detail: "Tavily · 1" });
+      onEvent({ type: "phase", phase: "retrieval" });
+      onEvent({ type: "meta", kb_used: 0, web_search: meta });
+      onEvent({ type: "token", delta: "最新价" });
+      onEvent({ type: "done", answer: "最新价 [^1]", web_search: meta,
+        notices: [{ code: "web_search_performed", message: "后端文案" }],
+        citations: [{ source: "Tavily", identifier: "https://www.example.com/price", title: "价格页",
+          snippet: "片段", relevance: 0.9, pub_date: "2026-12-20" }] });
+    });
+    wrap(<ChatPage />);
+    const slider = await screen.findByTestId("chat-web-search");
+    expect(slider).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(slider);
+    expect(await screen.findByTestId("chat-web-search-chip")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("chat-draft-input"), { target: { value: "最新价格？" } });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    expect(await screen.findByTestId("chat-web-status")).toHaveTextContent("本轮已联网搜索（Tavily，1 条，日期 2026-12-20）");
+    expect(screen.getByTestId("chat-web-search-meta")).toHaveTextContent("联网 · Tavily · 1 条");
+    expect(screen.getByTestId("citation-chips")).toHaveTextContent("网页 · 2026-12-20");
+    await waitFor(() => expect(call).toHaveBeenCalledWith("POST", "/api/session/save",
+      expect.objectContaining({ context: { web_search: true } })));
+  });
+
+  it("restores the per-session slider state from session context", async () => {
+    webGateOn = true;
+    sessionContext = { web_search: true };
+    wrap(<ChatPage />, "/knowledge/chat/chat-old");
+    expect(await screen.findByText("旧回答")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("chat-web-search")).toHaveAttribute("aria-checked", "true"));
+  });
+
+  it("shows the empty notice as a warning", async () => {
+    webGateOn = true;
+    postSse.mockImplementation(async (_p: string, _b: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "done", answer: "知识库回答", citations: [],
+        web_search: { requested: true, performed: true, result_count: 0, degraded_reason: "empty" },
+        notices: [{ code: "web_search_empty", message: "后端文案" }] });
+    });
+    wrap(<ChatPage />);
+    fireEvent.click(await screen.findByTestId("chat-web-search"));
+    fireEvent.change(screen.getByTestId("chat-draft-input"), { target: { value: "最新价格？" } });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    expect(await screen.findByTestId("chat-notice")).toHaveTextContent("联网未找到相关结果，本轮仅用知识库回答");
+  });
+});
+
+describe("CitationAnswer web cards (batch 2)", () => {
+  it("grades web vs KB cards with provider, domain and date / date-unknown", () => {
+    render(
+      <MemoryRouter>
+        <CitationAnswer
+          content={"甲 [^1] 乙 [^2] 丙 [^3]\n\n[^1]: 网页一\n\n[^2]: 网页二\n\n[^3]: 知识库一"}
+          citations={[
+            { source: "Tavily", identifier: "https://www.example.com/a", title: "网页标题", snippet: "s1",
+              relevance: 0.9, pub_date: "2026-12-20" },
+            { source: "DuckDuckGo", identifier: "https://news.example.org/b", title: "无日期网页", snippet: "s2",
+              relevance: 0.8, pub_date: null },
+            { source: "kb", identifier: "kb:S1#c0", title: "专利 A", snippet: "s3", relevance: 0.9, page: 5 },
+          ]}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("citation-web-tag-1")).toHaveTextContent("网页 · Tavily");
+    expect(screen.getByTestId("citation-web-domain-1")).toHaveTextContent("example.com");
+    expect(screen.getByTestId("citation-web-date-1")).toHaveTextContent("2026-12-20");
+    expect(screen.getByTestId("citation-web-tag-2")).toHaveTextContent("网页 · DuckDuckGo");
+    expect(screen.getByTestId("citation-web-date-2")).toHaveTextContent("日期未知");
+    expect(screen.getByTestId("citation-card-3")).toHaveTextContent("知识库");
+    expect(screen.getByRole("link", { name: "网页标题" })).toHaveAttribute("href", "https://www.example.com/a");
   });
 });

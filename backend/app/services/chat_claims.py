@@ -125,6 +125,11 @@ def build_sourced_claims(
         # 否则任一不可解析的标识就能让整条封顶逃逸。
         elif _wiki_only_sources(chunk_ids, by_id):
             conf = min(conf, cap)
+        # 联网批 1：web-only 支撑封顶（仿 wiki 先例）；全部无日期 web
+        # 更严。混合 KB/web 不封顶（KB 支撑在场）。
+        web_cap = _web_only_cap(chunk_ids, by_id, settings)
+        if web_cap is not None:
+            conf = min(conf, web_cap)
         out.append(
             SourcedClaim(
                 text=v.text,
@@ -323,6 +328,28 @@ def _wiki_only_sources(chunk_ids: list[str], by_id: dict[str, object]) -> bool:
     return all(is_wiki_evidence(e) for e in known)
 
 
+def _web_only_cap(
+    chunk_ids: list[str], by_id: dict[str, object], settings: Settings
+) -> float | None:
+    """联网批 1：claim 全部已知支撑为 web 时的置信度封顶，否则 None。
+
+    与 _wiki_only_sources 同构：未知标识不否决封顶（防逃逸），全未知或
+    空返回 None。全部 web 均无 pub_date 时用更严的 undated 封顶。
+    """
+    from .chat_web_search import is_web_evidence
+
+    if not chunk_ids:
+        return None
+    known = [by_id[c] for c in chunk_ids if c in by_id]
+    if not known or not all(is_web_evidence(e) for e in known):
+        return None
+    if all(not getattr(e, "pub_date", None) for e in known):
+        return float(
+            getattr(settings, "web_claim_confidence_cap_undated", 0.5) or 0.5
+        )
+    return float(getattr(settings, "web_claim_confidence_cap", 0.6) or 0.6)
+
+
 def _indices_to_chunk_ids(indices: list[int], sources: list[Evidence]) -> list[str]:
     ids: list[str] = []
     for idx in indices:
@@ -376,13 +403,36 @@ def _locators_for_chunks(
     for cid in chunk_ids:
         ev = by_id.get(cid)
         if ev is None:
-            out.append({"chunk_id": cid, "page": None, "paragraph": None})
+            out.append(
+                {
+                    "chunk_id": cid,
+                    "page": None,
+                    "paragraph": None,
+                    "source": None,
+                    "source_type": None,
+                    "pub_date": None,
+                }
+            )
             continue
+        # 联网批 1：audit 标注来源类型，web 与 KB 可区分（脚注分级数据）。
+        from .chat_web_search import is_web_evidence
+        from .wiki.retrieve import is_wiki_evidence
+
+        source_type = (
+            "web"
+            if is_web_evidence(ev)
+            else "wiki"
+            if is_wiki_evidence(ev)
+            else "kb"
+        )
         out.append(
             {
                 "chunk_id": cid,
                 "page": ev.page,
                 "paragraph": ev.paragraph,
+                "source": ev.source,
+                "source_type": source_type,
+                "pub_date": ev.pub_date,
             }
         )
     return out

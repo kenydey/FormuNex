@@ -91,6 +91,9 @@ class ChatRequest(BaseModel):
     chat_session_id: str | None = Field(default=None, max_length=80)
     # 深度模式（方案 §5.1.1）：先做 PageIndex 两阶段检索（长文档目录树导航），把按页定位的读取结果并入证据。
     deep: bool = False
+    # 联网搜索滑块（批 1）：用户逐会话显式开启才联网；总闸
+    # chat_web_search_enabled 默认关时后端忽略本字段。旧客户端不传即 False。
+    web_search: bool = False
 
 
 def structure_retrieval_context(structure: dict | None) -> str:
@@ -143,3 +146,7 @@ class ChatResponse(BaseModel):
     # B-1 — fail-open 降级显式提示位：numeric check 跳过、BM25-only 退化时
     # 携带可见提示。每个元素 {"code": str, "message": str}，message 为中文。
     notices: list[dict] | None = None
+    # 联网搜索 meta（批 1）：{requested, performed, provider, result_count,
+    # cited_count, cached, date_min, date_max, degraded_reason, latency_ms}；
+    # 未请求联网时为 None。
+    web_search: dict | None = None
