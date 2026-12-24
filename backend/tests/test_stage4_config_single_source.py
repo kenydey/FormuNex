@@ -42,6 +42,7 @@ REGISTRY_SNAPSHOT = frozenset([
     "chat_clarification_enabled", "chat_composer_plus_enabled",
     "chat_cross_encoder_enabled", "chat_multi_turn_enabled",
     "chat_skills_runtime_enabled", "chat_structured_enabled",
+    "chat_web_search_enabled", "chat_web_search_measurement_enabled",
     "chem_extract_enabled", "chemtools_descriptor_features", "chemtools_enabled",
     "citation_expand_enabled", "citation_locator_preflight_blocking",
     "citation_locator_preflight_enabled", "connectors_builtin_enabled",
@@ -138,7 +139,7 @@ def test_registry_validation_rejects_synthetic_mismatches():
 
 
 def test_registry_snapshot():
-    assert len(REGISTRY_SNAPSHOT) == 133
+    assert len(REGISTRY_SNAPSHOT) == 135
     assert {f.attr for f in FLAG_REGISTRY} == REGISTRY_SNAPSHOT
 
 
