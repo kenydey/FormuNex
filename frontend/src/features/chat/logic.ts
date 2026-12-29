@@ -1,6 +1,6 @@
 /** Pure helpers of the Q&A chat and the shell banners (unit-tested in logic.test.ts). */
 import type { ThinkingStep } from "@/api/stream";
-import type { ChatMessage, ChatStreamEvent, Evidence, PlatformHealth, WebSearchMeta } from "./types";
+import type { ChatMessage, ChatStreamEvent, Evidence, PlatformHealth, ToolCardData, WebSearchMeta } from "./types";
 
 // ── Citations ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -270,7 +270,8 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
     case "tool_start": {
       const id = `tool:${ev.name}:${steps.filter((s) => s.kind === "tool").length}`;
       return { ...m, phase: "tools", toolStatus: ev.label || ev.name,
-        steps: [...steps, { id, kind: "tool", title: ev.label || ev.name, status: "running" }] };
+        steps: [...steps, { id, kind: "tool", title: ev.label || ev.name, status: "running" }],
+        toolCards: [...(m.toolCards ?? []), { id, name: ev.name, label: ev.label ?? null, args: ev.args ?? null }] };
     }
     case "tool_result": {
       const idx = [...steps].reverse().findIndex((s) => s.kind === "tool" && s.status === "running" && s.id.startsWith(`tool:${ev.name}:`));
@@ -279,7 +280,15 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
         const i = steps.length - 1 - idx;
         next[i] = { ...next[i], status: ev.ok ? "done" : "error", detail: ev.summary };
       }
-      return { ...m, steps: next, toolStatus: ev.ok ? m.toolStatus : `✕ ${ev.name}` };
+      const cards = (m.toolCards ?? []).slice();
+      const ci = [...cards].reverse().findIndex((c) => c.name === ev.name && c.ok === undefined);
+      const done: ToolCardData = { id: `tool:${ev.name}:${cards.length}`, name: ev.name, ok: ev.ok,
+        summary: ev.summary ?? null, data: ev.data ?? null };
+      if (ci >= 0) {
+        const i = cards.length - 1 - ci;
+        cards[i] = { ...cards[i], ok: ev.ok, summary: ev.summary ?? null, data: ev.data ?? null };
+      } else cards.push(done);
+      return { ...m, steps: next, toolCards: cards, toolStatus: ev.ok ? m.toolStatus : `✕ ${ev.name}` };
     }
     case "token": {
       const hasAnswering = steps.some((s) => s.id === "phase:answering");
@@ -314,6 +323,142 @@ export function applyChatEvent(m: ChatMessage, ev: ChatStreamEvent): ChatMessage
     default:
       return m;
   }
+}
+
+// ── Tool cards (形态 B 批 1) ───────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Provenance of each chem tool's numbers, as an i18n suffix
+ * (``chat.tool.source.<suffix>``), from the backend tool descriptions in
+ * ``chat_chem_tools.openai_tool_schemas``. Tools with mixed/unknown
+ * provenance (chemical_profile, safety_flags, explosive_check,
+ * synthetic_accessibility) are absent on purpose: the card then shows the
+ * tool name without inventing a source. A structured ``data.source`` from
+ * the backend overrides this map.
+ */
+const TOOL_SOURCE: Record<string, string> = {
+  name_to_smiles: "pubchem",
+  name_to_cas: "pubchem",
+  func_groups: "rdkit",
+  mol_descriptors: "rdkit",
+  mol_similarity: "rdkit",
+  validate_smiles: "rdkit",
+  patent_check: "molbloom",
+  substructure_search: "materials",
+  scaffold_substitutes: "materials",
+  surechembl_lookup: "surechembl",
+  surechembl_similar: "surechembl",
+  surechembl_search: "surechembl",
+  recognize_structure: "ocsr",
+};
+
+export interface ToolCardRow { key: string; value: string }
+export interface ToolCardHit { name: string; smiles?: string; similarity?: number }
+export interface ToolCardView {
+  /** SMILES to depict (result first, then call args), de-duplicated, ≤ 2. */
+  smiles: string[];
+  /** Key numeric/text rows, values verbatim from the tool return. */
+  rows: ToolCardRow[];
+  groups: string[];
+  hits: ToolCardHit[];
+  warnings: string[];
+  /** i18n suffix for the source label, a raw backend ``data.source``, or null. */
+  source: string | null;
+  /** True when the summary text is not already represented by rows/groups/hits/SMILES. */
+  showSummary: boolean;
+}
+
+const asRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+const asText = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+/**
+ * Derive a tool card's display model. Structured ``data`` (when the backend
+ * sends it) wins field by field; otherwise the current backend summary
+ * formats (``summarize_tool_result``: ``MW=…, LogP=…, TPSA=…`` /
+ * ``SMILES=…`` / ``官能团: …``) and the ``tool_start`` args (``smiles`` /
+ * ``smiles_a`` / ``smiles_b``) supply the depiction and numeric rows.
+ * Anything unparsed degrades to showing the summary text as-is.
+ */
+export function toolCardView(card: ToolCardData): ToolCardView {
+  const data = asRecord(card.data);
+  const args = asRecord(card.args);
+  const summary = card.summary ?? "";
+  const smiles: string[] = [];
+  const addSmiles = (v: unknown) => {
+    const s = asText(v);
+    if (s && !smiles.includes(s) && smiles.length < 2) smiles.push(s);
+  };
+  const rows: ToolCardRow[] = [];
+  const addRow = (key: string, v: unknown) => {
+    if (typeof v === "number" && Number.isFinite(v)) rows.push({ key, value: String(v) });
+    else if (typeof v === "boolean") rows.push({ key, value: String(v) });
+    else if (asText(v)) rows.push({ key, value: asText(v)! });
+  };
+  let groups: string[] = [];
+  let hits: ToolCardHit[] = [];
+  let warnings: string[] = [];
+
+  if (data) {
+    // Backend whitelist (chat_chem_tools.structured_tool_data): scalars
+    // smiles/cas/similarity/patented/explosive/valid/roundtrip_ok/
+    // atom_count/ring_count/sa_score/tier (image_sha is an internal ref,
+    // not displayed), dicts properties/safety/profile/result, lists
+    // func_groups/hits/alternatives/results/warnings.
+    addSmiles(data.smiles ?? data.canonical_smiles);
+    for (const k of ["cas", "similarity", "patented", "explosive", "valid", "roundtrip_ok",
+      "atom_count", "ring_count", "sa_score", "tier"]) addRow(k, data[k]);
+    const props = asRecord(data.properties);
+    if (props) for (const [k, v] of Object.entries(props)) addRow(k, v);
+    const safety = asRecord(data.safety);
+    if (safety) for (const [k, v] of Object.entries(safety)) addRow(k, v);
+    for (const dictKey of ["profile", "result"]) {
+      const d = asRecord(data[dictKey]);
+      if (!d) continue;
+      addSmiles(d.smiles);
+      if (!rows.some((r) => r.key === "cas")) addRow("cas", d.cas);
+      const name = asText(d.name) ?? asText(d.title);
+      if (name) hits.push({ name, smiles: asText(d.smiles) ?? undefined });
+    }
+    if (Array.isArray(data.warnings)) warnings = data.warnings.filter((w): w is string => !!asText(w));
+    if (Array.isArray(data.func_groups)) groups = data.func_groups.filter((g): g is string => !!asText(g));
+    const rawHits = [data.hits, data.alternatives, data.results].find(Array.isArray) as unknown[] | undefined;
+    if (rawHits) {
+      hits = [...hits, ...rawHits.slice(0, 5).flatMap((h) => {
+        const r = asRecord(h);
+        const name = r && (asText(r.name) ?? asText(r.title));
+        if (!r || !name) return [];
+        return [{ name, smiles: asText(r.smiles) ?? undefined,
+          similarity: typeof r.similarity === "number" ? r.similarity : undefined }];
+      })];
+    }
+  }
+  if (!rows.length && summary) {
+    // mol_descriptors summary: "MW=<mol_wt>, LogP=<logp>, TPSA=<tpsa>"
+    const mw = /MW=([^,\s]+)/.exec(summary)?.[1];
+    const logp = /LogP=([^,\s]+)/.exec(summary)?.[1];
+    const tpsa = /TPSA=([^,\s]+)/.exec(summary)?.[1];
+    if (mw && mw !== "None") rows.push({ key: "mol_wt", value: mw });
+    if (logp && logp !== "None") rows.push({ key: "logp", value: logp });
+    if (tpsa && tpsa !== "None") rows.push({ key: "tpsa", value: tpsa });
+  }
+  if (!groups.length && summary.startsWith("官能团: ")) {
+    const rest = summary.slice("官能团: ".length).trim();
+    if (rest && rest !== "无") groups = rest.split(/,\s*/).filter(Boolean);
+  }
+  if (!smiles.length && summary) addSmiles(/SMILES=(\S+)/.exec(summary)?.[1]);
+  if (args) {
+    addSmiles(args.smiles);
+    addSmiles(args.smiles_a);
+    addSmiles(args.smiles_b);
+  }
+  const represented = rows.length > 0 || groups.length > 0 || hits.length > 0
+    || (smiles.length > 0 && /SMILES=\S+/.test(summary));
+  return {
+    smiles, rows, groups, hits, warnings,
+    source: asText(data?.source) ?? TOOL_SOURCE[card.name] ?? null,
+    showSummary: !!summary && (card.ok === false || !represented),
+  };
 }
 
 /** Last turns sent as ``history`` (backend: ≤ 12 turns, ≤ 8000 chars each). */

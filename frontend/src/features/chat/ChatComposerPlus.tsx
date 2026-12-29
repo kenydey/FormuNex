@@ -10,7 +10,7 @@ import { trailingToken } from "./logic";
 import { builtinTarget, playbookTarget, uncoveredBuiltins, type PlaybookContext, type PlaybookTarget } from "./playbooks";
 import type { BuiltinConnector, McpServerConfig, UnifiedSkill } from "./types";
 
-export type ChatMode = "chat" | "evidence";
+export type ChatMode = "chat" | "evidence" | "chem";
 export const MAX_MCP = 4;
 
 export interface ComposerSelection {
@@ -32,11 +32,13 @@ export function useSkills(enabled: boolean) {
  * "+" menu of the composer: answer mode, chat skills, playbooks (→ their pages, carrying the current question and
  * project; prompt-only ones prefill the draft), built-in connectors and MCP servers (≤ 4).
  */
-export function ChatComposerPlus({ value, onChange, context, onPrefill }: {
+export function ChatComposerPlus({ value, onChange, context, onPrefill, chemModeEnabled = false }: {
   value: ComposerSelection; onChange: (v: ComposerSelection) => void;
   /** Current question / project handed to the playbook's target page. */
   context?: PlaybookContext;
   onPrefill?: (text: string) => void;
+  /** 化学模式总闸（chat_chem_mode_enabled）：关时模式三态不渲染 chem 选项。 */
+  chemModeEnabled?: boolean;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -73,6 +75,7 @@ export function ChatComposerPlus({ value, onChange, context, onPrefill }: {
         <Segmented<ChatMode> value={value.mode} onChange={(mode) => onChange({ ...value, mode })} options={[
           { value: "chat", label: t("chat.mode.chat", "普通问答") },
           { value: "evidence", label: t("chat.mode.evidence", "文献综合") },
+          ...(chemModeEnabled ? [{ value: "chem" as ChatMode, label: t("chat.mode.chem", "化学") }] : []),
         ]} />
       </div>
       <Typography.Text type="secondary">{t("chat.plus.skills", "对话技能")}</Typography.Text>

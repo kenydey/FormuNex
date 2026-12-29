@@ -10,6 +10,7 @@ vi.mock("@/api/client", () => ({ call: (...a: unknown[]) => call(...a), ApiError
 vi.mock("@/app/session", () => ({ useSession: () => ({ can: () => true }) }));
 vi.mock("@/api/stream", () => ({ postSse: (...a: unknown[]) => postSse(...a) }));
 vi.mock("@/shared/Markdown", () => ({ Markdown: ({ content }: { content: string }) => <div>{content}</div> }));
+vi.mock("@/shared/StructureSvg", () => ({ StructureSvg: ({ smiles }: { smiles: string }) => <code>{smiles}</code> }));
 
 import "@/app/i18n";
 import ChatPage from "./ChatPage";
@@ -33,10 +34,12 @@ function wrap(ui: React.ReactNode, path = "/knowledge/chat") {
 }
 
 let webGateOn = false;
-let sessionContext: { web_search?: boolean } | null = null;
+let chemGateOn = false;
+let sessionContext: { web_search?: boolean; mode?: string } | null = null;
 
 beforeEach(() => {
   webGateOn = false;
+  chemGateOn = false;
   sessionContext = null;
   call.mockReset();
   postSse.mockReset();
@@ -47,6 +50,7 @@ beforeEach(() => {
     if (path === "/api/session/save") return { ok: "1" };
     if (path === "/api/settings/env-flags") return { flags: [
       { attr: "chat_web_search_enabled", value: webGateOn },
+      { attr: "chat_chem_mode_enabled", value: chemGateOn },
       { attr: "chat_composer_plus_enabled", value: true },
     ] };
     if (path.startsWith("/api/session/load/")) return {
@@ -135,7 +139,7 @@ describe("ChatPage web search (batch 2)", () => {
     expect(screen.getByTestId("chat-web-search-meta")).toHaveTextContent("联网 · Tavily · 1 条");
     expect(screen.getByTestId("citation-chips")).toHaveTextContent("网页 · 2026-12-20");
     await waitFor(() => expect(call).toHaveBeenCalledWith("POST", "/api/session/save",
-      expect.objectContaining({ context: { web_search: true } })));
+      expect.objectContaining({ context: { web_search: true, mode: "chat" } })));
   });
 
   it("restores the per-session slider state from session context", async () => {
@@ -184,5 +188,67 @@ describe("CitationAnswer web cards (batch 2)", () => {
     expect(screen.getByTestId("citation-web-date-2")).toHaveTextContent("日期未知");
     expect(screen.getByTestId("citation-card-3")).toHaveTextContent("知识库");
     expect(screen.getByRole("link", { name: "网页标题" })).toHaveAttribute("href", "https://www.example.com/a");
+  });
+});
+
+describe("ChatPage chem mode (form B batch 1)", () => {
+  it("hides the chem switch and chip while the deployment gate is off", async () => {
+    wrap(<ChatPage />);
+    expect(await screen.findByText("旧会话")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-deep")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-chem-mode")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("chat-chem-mode-chip")).not.toBeInTheDocument();
+  });
+
+  it("toggles chem mode, sends mode=chem, saves it in session context, and renders the tool card", async () => {
+    chemGateOn = true;
+    postSse.mockImplementation(async (_p: string, body: { mode: string }, onEvent: (e: unknown) => void) => {
+      expect(body.mode).toBe("chem");
+      onEvent({ type: "phase", phase: "tools" });
+      onEvent({ type: "tool_start", name: "mol_descriptors", label: "计算分子描述符", args: { smiles: "CCO" } });
+      onEvent({ type: "tool_result", name: "mol_descriptors", ok: true, summary: "MW=46.07, LogP=-0.0014, TPSA=20.23" });
+      onEvent({ type: "token", delta: "乙醇" });
+      onEvent({ type: "done", answer: "乙醇分子量 46.07", citations: [] });
+    });
+    wrap(<ChatPage />);
+    const slider = await screen.findByTestId("chat-chem-mode");
+    expect(slider).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(slider);
+    expect(await screen.findByTestId("chat-chem-mode-chip")).toHaveTextContent("化学");
+    fireEvent.change(screen.getByTestId("chat-draft-input"), { target: { value: "乙醇的分子量？" } });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    const card = await screen.findByTestId("chat-tool-card-mol_descriptors");
+    expect(card).toHaveTextContent("分子描述符");
+    expect(card).toHaveTextContent("CCO");
+    expect(card).toHaveTextContent("46.07");
+    expect(card).toHaveTextContent("来源：RDKit 本地计算");
+    await waitFor(() => expect(call).toHaveBeenCalledWith("POST", "/api/session/save",
+      expect.objectContaining({ context: { web_search: false, mode: "chem" } })));
+  });
+
+  it("restores chem mode from session context; closing the chip returns to plain Q&A", async () => {
+    chemGateOn = true;
+    sessionContext = { mode: "chem" };
+    wrap(<ChatPage />, "/knowledge/chat/chat-old");
+    expect(await screen.findByText("旧回答")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("chat-chem-mode")).toHaveAttribute("aria-checked", "true"));
+    const chip = await screen.findByTestId("chat-chem-mode-chip");
+    fireEvent.click(chip.querySelector(".ant-tag-close-icon")!);
+    await waitFor(() => expect(screen.getByTestId("chat-chem-mode")).toHaveAttribute("aria-checked", "false"));
+    expect(screen.queryByTestId("chat-chem-mode-chip")).not.toBeInTheDocument();
+  });
+
+  it("does not send chem while the gate is off, even for a restored chem session", async () => {
+    sessionContext = { mode: "chem" };
+    postSse.mockImplementation(async (_p: string, body: { mode: string }, onEvent: (e: unknown) => void) => {
+      expect(body.mode).toBe("chat");
+      onEvent({ type: "done", answer: "普通回答", citations: [] });
+    });
+    wrap(<ChatPage />, "/knowledge/chat/chat-old");
+    expect(await screen.findByText("旧回答")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-chem-mode")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("chat-draft-input"), { target: { value: "继续" } });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    expect(await screen.findByText("普通回答")).toBeInTheDocument();
   });
 });
