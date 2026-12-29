@@ -38,7 +38,8 @@ APP = Path(__file__).resolve().parent.parent / "app"
 REGISTRY_SNAPSHOT = frozenset([
     "agent_bus_enabled", "agent_memory_enabled", "auto_adopt_next_doe_on_loop",
     "auto_audit_enabled", "auto_loop_on_sync", "auto_retrain", "celery_eager",
-    "chat_chem_tools_enabled", "chat_claim_check_enabled",
+    "chat_chem_mode_enabled", "chat_chem_tools_enabled",
+    "chat_claim_check_enabled",
     "chat_clarification_enabled", "chat_composer_plus_enabled",
     "chat_cross_encoder_enabled", "chat_multi_turn_enabled",
     "chat_skills_runtime_enabled", "chat_structured_enabled",
@@ -139,7 +140,7 @@ def test_registry_validation_rejects_synthetic_mismatches():
 
 
 def test_registry_snapshot():
-    assert len(REGISTRY_SNAPSHOT) == 135
+    assert len(REGISTRY_SNAPSHOT) == 136
     assert {f.attr for f in FLAG_REGISTRY} == REGISTRY_SNAPSHOT
 
 

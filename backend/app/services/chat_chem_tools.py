@@ -54,6 +54,64 @@ def build_tool_context(
     )
 
 
+# ── 化学模式（形态 B 批 0）──────────────────────────────────────────────
+# persona/数值纪律规则段：自行撰写，只补化学数值纪律，不重复引用纪律
+# （引用纪律由主 prompt / reviewer 管线负责，避免双份规则互相冲突）。
+CHEM_MODE_PERSONA = (
+    "【化学模式】你是 FormuNex 的化学模式助手，面向金属表面处理配方研发。"
+    "数值纪律：\n"
+    "1. 分子量、logP、TPSA、相似度等一切定量数值必须来自本轮工具返回；"
+    "工具未返回或调用失败时明说无数据，不得凭记忆补数或以估算冒充，"
+    "展示时保留工具给出的精度、不改写数值。\n"
+    "2. 拿到 SMILES 后先用 validate_smiles 校验、以规范式为准再做后续计算；"
+    "校验不通过时指出问题，不猜测修正结构。\n"
+    "3. logP 必须标注算法来源：mol_descriptors 的 logp 是 RDKit Crippen "
+    "估算值，与 PubChem XLogP3 不是同一量，不得混用或互换标注。\n"
+    "4. 工具给出的描述符、相似度、合成可及性等均为模型计算/预测值，"
+    "引用时标注「计算值，非实验测定」；安全筛查（patent_check / "
+    "explosive_check / safety_flags）只是预筛信号，不等于法规判定结论。\n"
+    "5. 名称解析（name_to_smiles / name_to_cas / surechembl_lookup）"
+    "无命中时如实说明未解析，不编造 CAS 号或结构。"
+)
+
+
+def chem_mode_active(mode: str | None, settings: Any) -> bool:
+    """chem 模式是否实际生效：请求 mode=chem 且总闸开（fail-closed）。
+
+    总闸 chat_chem_mode_enabled 默认关；settings 缺该属性（如测试
+    SimpleNamespace）同样按关处理，绝不默认放行。
+    """
+    return (mode or "").strip().lower() == "chem" and bool(
+        getattr(settings, "chat_chem_mode_enabled", False)
+    )
+
+
+def effective_chat_mode(mode: str | None, settings: Any) -> str:
+    """实际执行模式：总闸关时 chem 回落 chat，其余模式原样保留。
+
+    响应 mode 字段一律用本函数结果，前端据此知道 chem 是否被忽略。
+    """
+    raw = (mode or "chat").strip().lower() or "chat"
+    if raw == "chem" and not chem_mode_active(raw, settings):
+        return "chat"
+    return raw
+
+
+def should_offer_chem_tools(mode: str | None, settings: Any) -> bool:
+    """本轮是否向 LLM 提供化学工具 schema。
+
+    总闸关：与现状完全一致（所有模式常驻，零行为变化）。
+    总闸开：chem 模式给化学子集（即本模块全集）；普通 chat 不再常驻
+    （省 token、减少误调用）；evidence 保持现状（工具照常提供，
+    本批不改变文献综合模式行为）。
+    KB/文献检索不在工具循环内（上游 _augment_with_kb 已把证据并入
+    prompt），故子集无需另加检索工具，chem 模式同样保留 KB 证据。
+    """
+    if not getattr(settings, "chat_chem_mode_enabled", False):
+        return True
+    return effective_chat_mode(mode, settings) in ("chem", "evidence")
+
+
 def should_enable_tools(provider: str, settings: Any) -> bool:
     from .llm import _OPENAI_COMPAT_PROVIDERS
 
@@ -428,6 +486,46 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
     return f"{name} 完成"
 
 
+# ── 工具卡片结构化透传（形态 B 批 0）────────────────────────────────────
+# tool_result 事件此前只有 {name, ok, summary} 纯文本，前端卡片无数值可
+# 渲染。新增 data 字段：工具原始返回的关键字段白名单透传（不经 LLM
+# 转述，数值与工具返回逐项一致）。旧前端忽略未知字段，协议兼容。
+# moljson 刻意不透传（体积大；结构图由前端凭 smiles 走已有 SVG 端点）。
+_CARD_SCALAR_KEYS = (
+    "smiles", "cas", "similarity", "patented", "explosive", "image_sha",
+    "valid", "roundtrip_ok", "atom_count", "ring_count", "sa_score", "tier",
+)
+_CARD_DICT_KEYS = ("properties", "safety", "profile", "result")
+_CARD_LIST_CAPS = {"func_groups": 32, "hits": 10, "alternatives": 10,
+                   "results": 10, "warnings": 8}
+_CARD_DATA_MAX_CHARS = 16384
+
+
+def structured_tool_data(name: str, result: dict[str, Any]) -> dict[str, Any] | None:
+    """tool_result.data：成功时返回关键数值 dict，失败/无可透传字段返回 None。"""
+    if not result.get("ok"):
+        return None
+    data: dict[str, Any] = {}
+    for key in _CARD_SCALAR_KEYS:
+        if key in result:
+            data[key] = result[key]
+    for key in _CARD_DICT_KEYS:
+        if isinstance(result.get(key), dict):
+            data[key] = result[key]
+    for key, cap in _CARD_LIST_CAPS.items():
+        if isinstance(result.get(key), list):
+            data[key] = result[key][:cap]
+    if not data:
+        return None
+    if len(json_dumps(data)) > _CARD_DATA_MAX_CHARS:
+        # 超限时先丢大 dict（profile/result），保住标量与数值表。
+        for key in ("profile", "result"):
+            data.pop(key, None)
+        if len(json_dumps(data)) > _CARD_DATA_MAX_CHARS:
+            return None
+    return data
+
+
 # Re-export for monkeypatching in tests / loop
 from .llm import complete_chat_with_tools  # noqa: E402
 
@@ -443,8 +541,13 @@ def build_chat_messages(
     *,
     prompt: str,
     ctx: ChatToolContext,
+    mode: str = "chat",
 ) -> list[dict[str, Any]]:
     system = _SYSTEM_CHEM_TOOLS
+    if (mode or "").strip().lower() == "chem":
+        # 调用方须先经 effective_chat_mode 解析（总闸关时 mode 已回落
+        # chat、不会走到这里）；此处只按实际模式选 system 段。
+        system += f"\n\n{CHEM_MODE_PERSONA}"
     if ctx.allowed_image_refs:
         refs = ", ".join(sorted(ctx.allowed_image_refs))
         system += (
@@ -527,6 +630,9 @@ def run_tool_loop_events(
                     "name": name,
                     "ok": bool(out.get("ok")),
                     "summary": summarize_tool_result(name, out),
+                    # 卡片数据契约（批 0）：关键数值 dict 或 None，
+                    # 见 structured_tool_data 白名单；旧前端忽略。
+                    "data": structured_tool_data(name, out),
                 }
                 msgs.append(
                     {

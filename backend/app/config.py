@@ -910,6 +910,11 @@ class Settings(BaseSettings):
     search_round_deadline_s: float = 240
     # Wave 1 — artifact reproducibility audit as preflight check (default off).
     preflight_artifact_audit_enabled: bool = False
+    # 化学模式总闸（形态 B 批 0）：默认关。关时后端忽略请求 mode="chem"
+    # 回落普通 chat（fail-closed，零行为变化）；开时 chem 模式注入化学
+    # persona/数值纪律、工具集为化学子集，普通 chat 不再常驻化学工具
+    # schema（省 token）。关闸即回滚（无入库无迁移）。
+    chat_chem_mode_enabled: bool = False
     # Chat native chem tool-calling (OpenAI-compatible tools → chemtools / SureChemBL / OCSR).
     chat_chem_tools_enabled: bool = True
     chat_chem_tools_max_rounds: int = 4

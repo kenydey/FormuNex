@@ -65,7 +65,9 @@ class SourcedClaim(BaseModel):
     verifier: str | None = None
 
 
-ChatMode = Literal["chat", "evidence"]
+# chem = 化学模式（形态 B 批 0）：总闸 chat_chem_mode_enabled 默认关时
+# 后端忽略 chem 回落 chat（fail-closed），响应 mode 反映实际模式。
+ChatMode = Literal["chat", "evidence", "chem"]
 
 
 class ChatRequest(BaseModel):

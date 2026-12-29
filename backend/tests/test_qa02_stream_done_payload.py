@@ -127,7 +127,8 @@ def test_chem_tools_success_branch_finalizes_evidence_fields(monkeypatch, client
         cct, "build_tool_context", lambda **kw: {"tools": ["mol_descriptors"]}
     )
     monkeypatch.setattr(
-        cct, "build_chat_messages", lambda prompt, ctx: [{"role": "user", "content": prompt}]
+        cct, "build_chat_messages",
+        lambda prompt, ctx, mode="chat": [{"role": "user", "content": prompt}]
     )
 
     def fake_tool_loop(*, messages, ctx, api_key, model, base_url, max_tokens, settings):
