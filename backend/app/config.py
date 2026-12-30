@@ -919,6 +919,13 @@ class Settings(BaseSettings):
     # 增加 hsp_compatibility（Hansen RED 计算，δ 值调用方提供、
     # 不随包溶剂数据集）；关时不提供 schema 且执行拒绝。
     chem_hsp_enabled: bool = False
+    # OPSIN 名→结构总闸（形态 B 批 3）：默认关。开时化学工具集增加
+    # name_to_structure，chemical_lookup 无命中/空心命中时回退 OPSIN；
+    # 英文系统名经 EBI OPSIN 公共 API 解析（名称出境，卡片/工具描述
+    # 明示），中文名/商品名无效、失败诚实返回。chem_opsin_backend
+    # 为子配置：api（现行）/ jar（未打包，选它诚实失败，后续决策）。
+    chem_opsin_enabled: bool = False
+    chem_opsin_backend: str = "api"
     # Chat native chem tool-calling (OpenAI-compatible tools → chemtools / SureChemBL / OCSR).
     chat_chem_tools_enabled: bool = True
     chat_chem_tools_max_rounds: int = 4

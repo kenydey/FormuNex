@@ -21,6 +21,7 @@ TOOL_LABELS: dict[str, str] = {
     "substructure_search": "子结构检索",
     "scaffold_substitutes": "骨架替代",
     "hsp_compatibility": "HSP 溶剂相容性",
+    "name_to_structure": "OPSIN 名→结构",
 }
 
 
@@ -306,6 +307,16 @@ def openai_tool_schemas(ctx: ChatToolContext) -> list[dict]:
             },
             ["target", "solvents"],
         ))
+    if getattr(ctx.settings, "chem_opsin_enabled", False):
+        tools.append(_fn(
+            "name_to_structure",
+            "Parse an English IUPAC systematic name to a validated SMILES "
+            "via the EBI OPSIN public API (the name is sent to EBI). "
+            "English systematic names only — Chinese names and trade "
+            "names will fail; on failure say so, never guess a structure.",
+            {"name": {"type": "string"}},
+            ["name"],
+        ))
     if ctx.allowed_image_refs:
         tools.append(
             _fn(
@@ -509,6 +520,22 @@ def _dispatch(name: str, args: dict[str, Any], ctx: ChatToolContext) -> dict[str
             warnings=result.get("warnings") or [],
         )
 
+    if name == "name_to_structure":
+        if not getattr(ctx.settings, "chem_opsin_enabled", False):
+            return _fail("OPSIN 工具未启用（chem_opsin_enabled 默认关）")
+        from .opsin import name_to_structure
+
+        hit = name_to_structure(str(args.get("name") or ""), settings=ctx.settings)
+        if not hit:
+            return _fail(
+                "OPSIN 未解析（仅英文系统名有效，中文名/商品名无效；"
+                "或 API 不可达）——如实说明，不要猜测结构"
+            )
+        return _ok(
+            smiles=hit["smiles"], inchikey=hit.get("inchikey"),
+            source="opsin", validated=True,
+        )
+
     if name == "hsp_compatibility":
         if not getattr(ctx.settings, "chem_hsp_enabled", False):
             return _fail("HSP 工具未启用（chem_hsp_enabled 默认关）")
@@ -544,6 +571,8 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
         return f"相似结构 {n} 条"
     if name == "name_to_smiles":
         return f"SMILES={result.get('smiles')}"
+    if name == "name_to_structure":
+        return f"OPSIN SMILES={result.get('smiles')}（RDKit 校验通过）"
     if name == "hsp_compatibility":
         rows = (result.get("hsp") or {}).get("results") or []
         if rows:
@@ -563,6 +592,7 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
 _CARD_SCALAR_KEYS = (
     "smiles", "cas", "similarity", "patented", "explosive", "image_sha",
     "valid", "roundtrip_ok", "atom_count", "ring_count", "sa_score", "tier",
+    "inchikey", "source", "validated",
 )
 _CARD_DICT_KEYS = ("properties", "safety", "profile", "result", "hsp")
 _CARD_LIST_CAPS = {"func_groups": 32, "hits": 10, "alternatives": 10,

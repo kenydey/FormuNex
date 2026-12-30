@@ -250,6 +250,16 @@ describe("tool cards (chem mode batch 1)", () => {
     expect(hsp.warnings).toEqual(["模型估算，非实测"]);
     expect(hsp.source).toBe("hsp");
     expect(hsp.showSummary).toBe(false);
+    const opsin = toolCardView({ id: "t", name: "name_to_structure", ok: true,
+      summary: "OPSIN SMILES=CCCCOCCO（RDKit 校验通过）",
+      data: { smiles: "CCCCOCCO", inchikey: "POAOYUHQDCAZBD-UHFFFAOYSA-N",
+        source: "opsin", validated: true } });
+    expect(opsin.smiles).toEqual(["CCCCOCCO"]);
+    expect(opsin.rows).toEqual([
+      { key: "inchikey", value: "POAOYUHQDCAZBD-UHFFFAOYSA-N" },
+      { key: "validated", value: "true" },
+    ]);
+    expect(opsin.source).toBe("opsin");
   });
 
   it("degrades to the summary text for counts, failures and unknown tools", () => {

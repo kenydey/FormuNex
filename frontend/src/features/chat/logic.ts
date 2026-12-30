@@ -350,6 +350,7 @@ const TOOL_SOURCE: Record<string, string> = {
   surechembl_similar: "surechembl",
   surechembl_search: "surechembl",
   hsp_compatibility: "hsp",
+  name_to_structure: "opsin",
   recognize_structure: "ocsr",
 };
 
@@ -408,7 +409,7 @@ export function toolCardView(card: ToolCardData): ToolCardView {
     // func_groups/hits/alternatives/results/warnings.
     addSmiles(data.smiles ?? data.canonical_smiles);
     for (const k of ["cas", "similarity", "patented", "explosive", "valid", "roundtrip_ok",
-      "atom_count", "ring_count", "sa_score", "tier"]) addRow(k, data[k]);
+      "atom_count", "ring_count", "sa_score", "tier", "inchikey", "validated"]) addRow(k, data[k]);
     const props = asRecord(data.properties);
     if (props) for (const [k, v] of Object.entries(props)) addRow(k, v);
     const safety = asRecord(data.safety);

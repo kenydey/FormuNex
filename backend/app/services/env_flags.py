@@ -86,6 +86,11 @@ FLAG_REGISTRY: tuple[EnvFlag, ...] = (
             "RED 相容性计算，δ 值由调用方提供、不随包溶剂数据集，"
             "结果为模型估算）；默认关。",
             "agent"),
+    EnvFlag("chem_opsin_enabled", "OPSIN 名→结构",
+            "开启后化学工具集增加 name_to_structure，名称查询无命中时"
+            "回退 OPSIN 解析英文系统名→SMILES（经 EBI 公共 API，名称"
+            "出境；中文名/商品名无效）；默认关。",
+            "agent", "需网络"),
     EnvFlag("evidence_doi_verify_enabled", "Evidence DOI 校验",
             "回答中的 DOI 经 Crossref 校验；失败/撤稿关联会写入脚注警告。",
             "agent", "需网络"),
