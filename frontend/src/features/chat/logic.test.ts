@@ -243,6 +243,13 @@ describe("tool cards (chem mode batch 1)", () => {
       summary: "patent_check 完成", data: { patented: true } });
     expect(patent.rows).toEqual([{ key: "patented", value: "true" }]);
     expect(patent.source).toBe("molbloom");
+    const hsp = toolCardView({ id: "t", name: "hsp_compatibility", ok: true,
+      summary: "HSP 相容性（模型估算）: 最佳 s1 RED=1.0（borderline），共 1 项",
+      data: { hsp: { estimate: true, results: [{ name: "s1", red: 1.0, verdict: "borderline" }] } } });
+    expect(hsp.rows).toEqual([{ key: "s1", value: "RED=1 (borderline)" }]);
+    expect(hsp.warnings).toEqual(["模型估算，非实测"]);
+    expect(hsp.source).toBe("hsp");
+    expect(hsp.showSummary).toBe(false);
   });
 
   it("degrades to the summary text for counts, failures and unknown tools", () => {

@@ -915,6 +915,10 @@ class Settings(BaseSettings):
     # persona/数值纪律、工具集为化学子集，普通 chat 不再常驻化学工具
     # schema（省 token）。关闸即回滚（无入库无迁移）。
     chat_chem_mode_enabled: bool = False
+    # HSP 溶剂相容性工具总闸（形态 B 批 2）：默认关。开时化学工具集
+    # 增加 hsp_compatibility（Hansen RED 计算，δ 值调用方提供、
+    # 不随包溶剂数据集）；关时不提供 schema 且执行拒绝。
+    chem_hsp_enabled: bool = False
     # Chat native chem tool-calling (OpenAI-compatible tools → chemtools / SureChemBL / OCSR).
     chat_chem_tools_enabled: bool = True
     chat_chem_tools_max_rounds: int = 4

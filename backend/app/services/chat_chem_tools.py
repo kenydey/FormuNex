@@ -20,6 +20,7 @@ TOOL_LABELS: dict[str, str] = {
     "surechembl_search": "SureChemBL 文献检索",
     "substructure_search": "子结构检索",
     "scaffold_substitutes": "骨架替代",
+    "hsp_compatibility": "HSP 溶剂相容性",
 }
 
 
@@ -256,6 +257,55 @@ def openai_tool_schemas(ctx: ChatToolContext) -> list[dict]:
             ["query"],
         ),
     ]
+    if getattr(ctx.settings, "chem_hsp_enabled", False):
+        tools.append(_fn(
+            "hsp_compatibility",
+            "Hansen solubility parameter (HSP) solvent compatibility: "
+            "RED=Ra/R0 ranking of caller-supplied solvents/blends against "
+            "a resin target sphere. All delta values (MPa^0.5) must be "
+            "provided by the caller/user — never invent delta values; "
+            "if unknown, ask the user. Result is a model estimate.",
+            {
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "d": {"type": "number"}, "p": {"type": "number"},
+                        "h": {"type": "number"},
+                        "radius": {"type": "number"},
+                    },
+                    "required": ["d", "p", "h", "radius"],
+                    "additionalProperties": False,
+                },
+                "solvents": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "d": {"type": "number"}, "p": {"type": "number"},
+                            "h": {"type": "number"},
+                            "components": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "d": {"type": "number"},
+                                        "p": {"type": "number"},
+                                        "h": {"type": "number"},
+                                        "volume_fraction": {"type": "number"},
+                                    },
+                                    "required": ["d", "p", "h", "volume_fraction"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            ["target", "solvents"],
+        ))
     if ctx.allowed_image_refs:
         tools.append(
             _fn(
@@ -459,6 +509,17 @@ def _dispatch(name: str, args: dict[str, Any], ctx: ChatToolContext) -> dict[str
             warnings=result.get("warnings") or [],
         )
 
+    if name == "hsp_compatibility":
+        if not getattr(ctx.settings, "chem_hsp_enabled", False):
+            return _fail("HSP 工具未启用（chem_hsp_enabled 默认关）")
+        from .hsp import evaluate_compatibility
+
+        try:
+            out = evaluate_compatibility(args.get("target"), args.get("solvents"))
+        except ValueError as exc:
+            return _fail(str(exc))
+        return _ok(hsp=out)
+
     return _fail(f"未知工具: {name}")
 
 
@@ -483,6 +544,14 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
         return f"相似结构 {n} 条"
     if name == "name_to_smiles":
         return f"SMILES={result.get('smiles')}"
+    if name == "hsp_compatibility":
+        rows = (result.get("hsp") or {}).get("results") or []
+        if rows:
+            best = rows[0]
+            return (f"HSP 相容性（模型估算）: 最佳 {best.get('name')} "
+                    f"RED={best.get('red')}（{best.get('verdict')}），"
+                    f"共 {len(rows)} 项")
+        return "HSP 相容性: 无结果"
     return f"{name} 完成"
 
 
@@ -495,7 +564,7 @@ _CARD_SCALAR_KEYS = (
     "smiles", "cas", "similarity", "patented", "explosive", "image_sha",
     "valid", "roundtrip_ok", "atom_count", "ring_count", "sa_score", "tier",
 )
-_CARD_DICT_KEYS = ("properties", "safety", "profile", "result")
+_CARD_DICT_KEYS = ("properties", "safety", "profile", "result", "hsp")
 _CARD_LIST_CAPS = {"func_groups": 32, "hits": 10, "alternatives": 10,
                    "results": 10, "warnings": 8}
 _CARD_DATA_MAX_CHARS = 16384

@@ -14,6 +14,7 @@ const ZH_TOOL_NAMES: Record<string, string> = {
   substructure_search: "子结构检索", scaffold_substitutes: "骨架替代",
   surechembl_lookup: "SureChEMBL 鉴定", surechembl_similar: "SureChEMBL 相似结构",
   surechembl_search: "SureChEMBL 文献检索", recognize_structure: "结构识别",
+  hsp_compatibility: "HSP 溶剂相容性",
 };
 const ZH_PROP_NAMES: Record<string, string> = {
   mol_wt: "分子量", logp: "LogP", tpsa: "TPSA", hbd: "氢键供体", hba: "氢键受体",
@@ -24,6 +25,7 @@ const ZH_PROP_NAMES: Record<string, string> = {
 const ZH_SOURCE_NAMES: Record<string, string> = {
   rdkit: "RDKit 本地计算", pubchem: "PubChem", surechembl: "SureChEMBL",
   materials: "材料库", ocsr: "结构识别", molbloom: "MolBloom 专利预筛",
+  hsp: "Hansen RED 计算（δ 值调用方提供）",
 };
 
 /**

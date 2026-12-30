@@ -349,6 +349,7 @@ const TOOL_SOURCE: Record<string, string> = {
   surechembl_lookup: "surechembl",
   surechembl_similar: "surechembl",
   surechembl_search: "surechembl",
+  hsp_compatibility: "hsp",
   recognize_structure: "ocsr",
 };
 
@@ -420,7 +421,18 @@ export function toolCardView(card: ToolCardData): ToolCardView {
       const name = asText(d.name) ?? asText(d.title);
       if (name) hits.push({ name, smiles: asText(d.smiles) ?? undefined });
     }
-    if (Array.isArray(data.warnings)) warnings = data.warnings.filter((w): w is string => !!asText(w));
+    const hsp = asRecord(data.hsp);
+    if (hsp && Array.isArray(hsp.results)) {
+      for (const r of hsp.results.slice(0, 10)) {
+        const rec = asRecord(r);
+        const name = rec && asText(rec.name);
+        if (rec && name && typeof rec.red === "number") {
+          rows.push({ key: name, value: `RED=${rec.red} (${asText(rec.verdict) ?? ""})` });
+        }
+      }
+      if (hsp.estimate === true) warnings.push("模型估算，非实测");
+    }
+    if (Array.isArray(data.warnings)) warnings = [...warnings, ...data.warnings.filter((w): w is string => !!asText(w))];
     if (Array.isArray(data.func_groups)) groups = data.func_groups.filter((g): g is string => !!asText(g));
     const rawHits = [data.hits, data.alternatives, data.results].find(Array.isArray) as unknown[] | undefined;
     if (rawHits) {

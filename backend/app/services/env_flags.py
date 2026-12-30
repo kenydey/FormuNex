@@ -81,6 +81,11 @@ FLAG_REGISTRY: tuple[EnvFlag, ...] = (
             "数值纪律并使用化学工具子集，普通模式不再常驻化学工具 schema；"
             "默认关，关时后端忽略 chem 回落普通聊天。",
             "agent"),
+    EnvFlag("chem_hsp_enabled", "HSP 溶剂相容性工具",
+            "开启后化学工具集增加 hsp_compatibility（Hansen 溶解度参数"
+            "RED 相容性计算，δ 值由调用方提供、不随包溶剂数据集，"
+            "结果为模型估算）；默认关。",
+            "agent"),
     EnvFlag("evidence_doi_verify_enabled", "Evidence DOI 校验",
             "回答中的 DOI 经 Crossref 校验；失败/撤稿关联会写入脚注警告。",
             "agent", "需网络"),
