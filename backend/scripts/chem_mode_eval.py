@@ -3,7 +3,7 @@
 题集 scripts/chem_mode_golden.json。两种用法：
 
 1. 跑对照（需已部署服务 + LLM key 在服务端配置；本脚本不持有 key）：
-       FORMUNEX_EVAL_TOKEN=... .venv/bin/python scripts/chem_mode_eval.py run \
+       CHEM_EVAL_TOKEN=... .venv/bin/python scripts/chem_mode_eval.py run \
            --base-url http://localhost:8000 --out chem_eval_results.jsonl
    前置：服务端开启 chat_chem_mode_enabled（总闸）及
    chem_hsp_enabled / chem_opsin_enabled /
@@ -154,7 +154,7 @@ def main() -> int:
     run = sub.add_parser("run", help="对已部署服务跑 chat/chem 对照")
     run.add_argument("--base-url", required=True)
     run.add_argument("--out", default="chem_eval_results.jsonl")
-    run.add_argument("--token-env", default="FORMUNEX_EVAL_TOKEN")
+    run.add_argument("--token-env", default="CHEM_EVAL_TOKEN")
     score = sub.add_parser("score", help="离线评分 results jsonl")
     score.add_argument("results")
     args = ap.parse_args()
