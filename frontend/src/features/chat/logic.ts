@@ -351,6 +351,7 @@ const TOOL_SOURCE: Record<string, string> = {
   surechembl_search: "surechembl",
   hsp_compatibility: "hsp",
   name_to_structure: "opsin",
+  sds_consistency_check: "sds_consistency",
   recognize_structure: "ocsr",
 };
 
@@ -432,6 +433,18 @@ export function toolCardView(card: ToolCardData): ToolCardView {
         }
       }
       if (hsp.estimate === true) warnings.push("模型估算，非实测");
+    }
+    const sds = asRecord(data.sds_consistency);
+    if (sds) {
+      const errors = Array.isArray(sds.errors) ? sds.errors : [];
+      const warns = Array.isArray(sds.warnings) ? sds.warnings : [];
+      rows.push({ key: "errors", value: String(errors.length) });
+      rows.push({ key: "warnings", value: String(warns.length) });
+      for (const f of [...errors, ...warns].slice(0, 10)) {
+        const rec = asRecord(f);
+        const msg = rec && asText(rec.message);
+        if (msg) warnings.push(msg);
+      }
     }
     if (Array.isArray(data.warnings)) warnings = [...warnings, ...data.warnings.filter((w): w is string => !!asText(w))];
     if (Array.isArray(data.func_groups)) groups = data.func_groups.filter((g): g is string => !!asText(g));

@@ -616,10 +616,68 @@ def _check_consistency(c: Check, docs: list[RegulatoryDocumentRow | DocumentData
     c.evidence["compared"] = {k: v for k, v in values.items()}
 
 
-def _check_sds_label(c: Check, docs: list[RegulatoryDocumentRow | DocumentData]) -> None:
+def _check_sds_consistency(c: Check, docs: list[RegulatoryDocumentRow | DocumentData],
+                           ingredients: list[dict] | None) -> None:
+    """形态 B 批 5 (sdsconv 规则借鉴): H/P validity, H ↔ pictogram ↔
+    signal-word consistency, CAS check digits and component-row alignment
+    over each SDS/label's structured facts, via the pure rules in
+    ``plm.sds_consistency`` (derived from the GHS engine's own tables).
+
+    Gated by ``plm_sds_consistency_gate_enabled`` (default off — zero
+    behaviour change). When on, ``plm_sds_consistency_gate_mode`` defaults
+    to ``warn`` （先警告后拦截）: every finding is recorded in notes /
+    evidence and nothing blocks. In ``block`` mode only deterministic
+    errors fail the check (non-waivable); consistency warnings never block.
+    """
+    settings = get_settings()
+    if not getattr(settings, "plm_sds_consistency_gate_enabled", False):
+        return
+    mode = str(getattr(settings, "plm_sds_consistency_gate_mode", "warn") or "warn").lower()
+    from ..sds_consistency import check_sds_consistency
+
+    components = [{"name": i.get("name"), "cas": i.get("cas_no"),
+                   "pct": i.get("weight_pct")} for i in (ingredients or [])]
+    seen: set[str] = set()
+    n_errors = n_warnings = 0
+    for d in docs:
+        if d.doc_type not in ("sds", "label"):
+            continue
+        facts = _facts(d) or {}
+        result = check_sds_consistency(
+            h_codes=facts.get("h_codes"), p_codes=facts.get("p_codes"),
+            pictograms=facts.get("pictograms"), signal_word=facts.get("signal_word"),
+            # Component rows belong to the SDS section 3; check them once,
+            # against the first SDS, not per label/language.
+            components=components if d.doc_type == "sds" and components else None)
+        if d.doc_type == "sds":
+            components = []
+        reg = getattr(d, "regulation", None) or DEFAULT_REGULATION
+        name = f"{d.doc_type.upper()} {d.lang}" + ("" if reg == "CN" else f" [{reg}]")
+        for finding in result["findings"]:
+            message = f"{name}：{finding['message']}"
+            if message in seen:
+                continue
+            seen.add(message)
+            if finding["severity"] == "error":
+                n_errors += 1
+                if mode == "block":
+                    c.fail(item_key("sds_consistency", d.id, finding["code"],
+                                    finding["subject"]), message, waivable=False)
+                else:
+                    c.notes.append(f"【SDS 一致性警告】{message}")
+            else:
+                n_warnings += 1
+                c.notes.append(f"【SDS 一致性警告】{message}")
+    c.evidence["sds_consistency"] = {"mode": mode, "errors": n_errors,
+                                     "warnings": n_warnings}
+
+
+def _check_sds_label(c: Check, docs: list[RegulatoryDocumentRow | DocumentData],
+                     ingredients: list[dict] | None = None) -> None:
     """SDS / label consistency, compared within one regulation only: a CN
     SDS and an EU SDS legitimately differ (different rule sets), so the
     comparison key is (lang, regulation), never lang alone."""
+    _check_sds_consistency(c, docs, ingredients)
     sds = {(d.lang, getattr(d, "regulation", None) or DEFAULT_REGULATION): _facts(d)
            for d in docs if d.doc_type == "sds" and _facts(d)}
     labels = [((d.lang, getattr(d, "regulation", None) or DEFAULT_REGULATION), _facts(d))
@@ -773,7 +831,9 @@ def evaluate_input(gate_input: GateInput) -> dict[str, Any]:
                gate_input.winning_experiment_id)
     _run_check(checks, "documents", _check_documents, checks["documents"], gate_input.document_problems)
     _run_check(checks, "consistency", _check_consistency, checks["consistency"], gate_input.documents)
-    _run_check(checks, "sds_label", _check_sds_label, checks["sds_label"], gate_input.documents)
+    _run_check(checks, "sds_label", _check_sds_label, checks["sds_label"], gate_input.documents,
+               (gate_input.formulation.snapshot or {}).get("ingredients")
+               if gate_input.formulation is not None else None)
     _run_check(checks, "required_fields", _check_fields, checks["required_fields"], gate_input.documents)
     if gate_input.classification_results is None:
         checks["data_gaps"].not_applicable = True
@@ -837,7 +897,8 @@ def evaluate(session: Session, revision_id: str) -> dict[str, Any]:
     if not docs_failed:
         _run_check(checks, "documents", _check_documents, checks["documents"], problems)
         _run_check(checks, "consistency", _check_consistency, checks["consistency"], docs)
-        _run_check(checks, "sds_label", _check_sds_label, checks["sds_label"], docs)
+        _run_check(checks, "sds_label", _check_sds_label, checks["sds_label"], docs,
+                   (fv.snapshot or {}).get("ingredients") if fv is not None else None)
         _run_check(checks, "required_fields", _check_fields, checks["required_fields"], docs)
     try:
         props = _classification_properties(docs)

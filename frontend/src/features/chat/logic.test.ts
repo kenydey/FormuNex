@@ -260,6 +260,14 @@ describe("tool cards (chem mode batch 1)", () => {
       { key: "validated", value: "true" },
     ]);
     expect(opsin.source).toBe("opsin");
+    const sds = toolCardView({ id: "t", name: "sds_consistency_check", ok: true,
+      summary: "SDS 一致性校验: 错误 1 项、警告 1 项",
+      data: { sds_consistency: { ok: false,
+        errors: [{ code: "unknown_h_code", message: "H 代码不在 GB 30000 词表中：H999" }],
+        warnings: [{ code: "pictogram_missing", message: "H314 应带象形图 GHS05" }] } } });
+    expect(sds.rows).toEqual([{ key: "errors", value: "1" }, { key: "warnings", value: "1" }]);
+    expect(sds.warnings).toEqual(["H 代码不在 GB 30000 词表中：H999", "H314 应带象形图 GHS05"]);
+    expect(sds.source).toBe("sds_consistency");
   });
 
   it("degrades to the summary text for counts, failures and unknown tools", () => {

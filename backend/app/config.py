@@ -926,6 +926,15 @@ class Settings(BaseSettings):
     # 为子配置：api（现行）/ jar（未打包，选它诚实失败，后续决策）。
     chem_opsin_enabled: bool = False
     chem_opsin_backend: str = "api"
+    # SDS 一致性校验发布门（形态 B 批 5，sdsconv 规则借鉴）：默认关。
+    # 开时 PLM 发布门 G8 对 SDS/标签做 H/P 有效性、H↔象形图↔信号词
+    # 一致性、CAS 校验位与成分行对齐校验，化学工具集增加
+    # sds_consistency_check。gate_mode 子配置默认 warn（先警告后拦截：
+    # 全部发现只记 notes/evidence 不拦发布）；回放误拦率验证后改
+    # block，确定性错误（无效 H/P、CAS 校验位错等）才拦截，一致性
+    # 类警告永不拦截。关闸即回滚。
+    plm_sds_consistency_gate_enabled: bool = False
+    plm_sds_consistency_gate_mode: str = "warn"
     # Chat native chem tool-calling (OpenAI-compatible tools → chemtools / SureChemBL / OCSR).
     chat_chem_tools_enabled: bool = True
     chat_chem_tools_max_rounds: int = 4

@@ -91,6 +91,11 @@ FLAG_REGISTRY: tuple[EnvFlag, ...] = (
             "回退 OPSIN 解析英文系统名→SMILES（经 EBI 公共 API，名称"
             "出境；中文名/商品名无效）；默认关。",
             "agent", "需网络"),
+    EnvFlag("plm_sds_consistency_gate_enabled", "SDS 一致性校验发布门",
+            "开启后 PLM 发布门对 SDS/标签做 H/P 有效性、H↔象形图↔信号词"
+            "一致性、CAS 校验位校验，化学工具集增加 sds_consistency_check；"
+            "默认警告档只留痕不拦截，mode=block 后确定性错误才拦截；默认关。",
+            "chem"),
     EnvFlag("evidence_doi_verify_enabled", "Evidence DOI 校验",
             "回答中的 DOI 经 Crossref 校验；失败/撤稿关联会写入脚注警告。",
             "agent", "需网络"),

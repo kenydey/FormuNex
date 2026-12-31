@@ -22,6 +22,7 @@ TOOL_LABELS: dict[str, str] = {
     "scaffold_substitutes": "骨架替代",
     "hsp_compatibility": "HSP 溶剂相容性",
     "name_to_structure": "OPSIN 名→结构",
+    "sds_consistency_check": "SDS 一致性校验",
 }
 
 
@@ -339,6 +340,35 @@ def openai_tool_schemas(ctx: ChatToolContext) -> list[dict]:
             {"name": {"type": "string"}},
             ["name"],
         ))
+    if getattr(ctx.settings, "plm_sds_consistency_gate_enabled", False):
+        tools.append(_fn(
+            "sds_consistency_check",
+            "Deterministic SDS/label consistency check (GB 30000): H/P code "
+            "validity, H-code vs pictogram vs signal-word consistency, CAS "
+            "check digits and component-row alignment. Pass exactly the "
+            "codes/rows from the draft being checked — never invent codes "
+            "to fill gaps; report findings verbatim.",
+            {
+                "h_codes": {"type": "array", "items": {"type": "string"}},
+                "p_codes": {"type": "array", "items": {"type": "string"}},
+                "pictograms": {"type": "array", "items": {"type": "string"},
+                               "description": "GHS01-GHS09 codes"},
+                "signal_word": {"type": "string",
+                                "description": "危险/警告 or Danger/Warning"},
+                "components": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "cas": {"type": "string"},
+                            "pct": {"type": "number"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ))
     if ctx.allowed_image_refs:
         tools.append(
             _fn(
@@ -569,6 +599,19 @@ def _dispatch(name: str, args: dict[str, Any], ctx: ChatToolContext) -> dict[str
             return _fail(str(exc))
         return _ok(hsp=out)
 
+    if name == "sds_consistency_check":
+        if not getattr(ctx.settings, "plm_sds_consistency_gate_enabled", False):
+            return _fail("SDS 一致性校验未启用"
+                         "（plm_sds_consistency_gate_enabled 默认关）")
+        from .plm.sds_consistency import check_sds_consistency
+
+        result = check_sds_consistency(
+            h_codes=args.get("h_codes"), p_codes=args.get("p_codes"),
+            pictograms=args.get("pictograms"),
+            signal_word=args.get("signal_word"),
+            components=args.get("components"))
+        return _ok(sds_consistency=result)
+
     return _fail(f"未知工具: {name}")
 
 
@@ -603,6 +646,10 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
                     f"RED={best.get('red')}（{best.get('verdict')}），"
                     f"共 {len(rows)} 项")
         return "HSP 相容性: 无结果"
+    if name == "sds_consistency_check":
+        result = result.get("sds_consistency") or {}
+        return (f"SDS 一致性校验: 错误 {len(result.get('errors') or [])} 项、"
+                f"警告 {len(result.get('warnings') or [])} 项")
     return f"{name} 完成"
 
 
@@ -616,7 +663,8 @@ _CARD_SCALAR_KEYS = (
     "valid", "roundtrip_ok", "atom_count", "ring_count", "sa_score", "tier",
     "inchikey", "source", "validated",
 )
-_CARD_DICT_KEYS = ("properties", "safety", "profile", "result", "hsp")
+_CARD_DICT_KEYS = ("properties", "safety", "profile", "result", "hsp",
+                   "sds_consistency")
 _CARD_LIST_CAPS = {"func_groups": 32, "hits": 10, "alternatives": 10,
                    "results": 10, "warnings": 8}
 _CARD_DATA_MAX_CHARS = 16384

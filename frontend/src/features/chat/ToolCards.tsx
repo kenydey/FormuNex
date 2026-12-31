@@ -15,6 +15,7 @@ const ZH_TOOL_NAMES: Record<string, string> = {
   surechembl_lookup: "SureChEMBL 鉴定", surechembl_similar: "SureChEMBL 相似结构",
   surechembl_search: "SureChEMBL 文献检索", recognize_structure: "结构识别",
   hsp_compatibility: "HSP 溶剂相容性", name_to_structure: "OPSIN 名→结构",
+  sds_consistency_check: "SDS 一致性校验",
 };
 const ZH_PROP_NAMES: Record<string, string> = {
   mol_wt: "分子量", logp: "LogP", tpsa: "TPSA", hbd: "氢键供体", hba: "氢键受体",
@@ -22,12 +23,14 @@ const ZH_PROP_NAMES: Record<string, string> = {
   explosive: "爆炸物标记", valid: "结构有效", roundtrip_ok: "往返校验",
   atom_count: "原子数", ring_count: "环数", sa_score: "SA 评分", tier: "等级",
   inchikey: "InChIKey", validated: "RDKit 校验",
+  errors: "错误", warnings: "警告",
 };
 const ZH_SOURCE_NAMES: Record<string, string> = {
   rdkit: "RDKit 本地计算", pubchem: "PubChem", surechembl: "SureChEMBL",
   materials: "材料库", ocsr: "结构识别", molbloom: "MolBloom 专利预筛",
   hsp: "Hansen RED 计算（δ 值调用方提供）",
   opsin: "EBI OPSIN API（英文系统名解析，名称出境）",
+  sds_consistency: "GB 30000 确定性规则校验",
 };
 
 /**
