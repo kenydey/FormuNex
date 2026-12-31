@@ -77,6 +77,28 @@ CHEM_MODE_PERSONA = (
 )
 
 
+CHEM_SKILL_ID = "chem-toolkit"
+
+
+def chem_mode_system_block() -> str:
+    """化学模式 system 段：persona/数值纪律 + 自有化学技能包（批 4）。
+
+    技能包经 chat_skills 通道带载（resources/chat_skills/chem-toolkit，
+    K-Dense rdkit/datamol/medchem 选摘审计后自有改写，无脚本/外呼）；
+    用户在 Skills 设置中禁用该包即单独下架，persona 不受影响。
+    调用方须先经 effective_chat_mode 解析——总闸关时 chem 已回落
+    chat、不会走到这里，故开关随模式总闸 fail-closed。
+    """
+    try:
+        from .chat_skills import skill_prompt_block
+
+        block = skill_prompt_block([CHEM_SKILL_ID])
+    except Exception:  # noqa: BLE001 — 技能包缺失不阻断化学模式
+        logger.debug("chem skill pack load skipped", exc_info=True)
+        block = ""
+    return f"{CHEM_MODE_PERSONA}\n\n{block}" if block else CHEM_MODE_PERSONA
+
+
 def chem_mode_active(mode: str | None, settings: Any) -> bool:
     """chem 模式是否实际生效：请求 mode=chem 且总闸开（fail-closed）。
 
@@ -646,7 +668,7 @@ def build_chat_messages(
     if (mode or "").strip().lower() == "chem":
         # 调用方须先经 effective_chat_mode 解析（总闸关时 mode 已回落
         # chat、不会走到这里）；此处只按实际模式选 system 段。
-        system += f"\n\n{CHEM_MODE_PERSONA}"
+        system += f"\n\n{chem_mode_system_block()}"
     if ctx.allowed_image_refs:
         refs = ", ".join(sorted(ctx.allowed_image_refs))
         system += (

@@ -1130,9 +1130,9 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
         # （structured）注入；非 chem 时为 None，零行为变化。
         chem_persona = None
         if req.mode == "chem":
-            from ..services.chat_chem_tools import CHEM_MODE_PERSONA
+            from ..services.chat_chem_tools import chem_mode_system_block
 
-            chem_persona = CHEM_MODE_PERSONA
+            chem_persona = chem_mode_system_block()
             prompt_prefix = (
                 f"{chem_persona}\n\n{prompt_prefix}" if prompt_prefix else chem_persona
             )
@@ -2153,9 +2153,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
 
                 _chem_persona = None
                 if req.mode == "chem":
-                    from ..services.chat_chem_tools import CHEM_MODE_PERSONA
+                    from ..services.chat_chem_tools import chem_mode_system_block
 
-                    _chem_persona = CHEM_MODE_PERSONA
+                    _chem_persona = chem_mode_system_block()
                 structured, struct_err, eff_sources = await asyncio.to_thread(
                     generate_structured_answer,
                     question,
@@ -2643,9 +2643,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                 # 化学模式 persona（批 0）：未走工具循环（provider 不
                 # 支持工具/工具禁用/循环失败回退）时在此注入，工具
                 # 循环路径已走 system 段、不会到达这里，无双份。
-                from ..services.chat_chem_tools import CHEM_MODE_PERSONA
+                from ..services.chat_chem_tools import chem_mode_system_block
 
-                prompt = f"{CHEM_MODE_PERSONA}\n\n{prompt}"
+                prompt = f"{chem_mode_system_block()}\n\n{prompt}"
             yield _sse({"type": "phase", "phase": "answering"})
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue(maxsize=256)
