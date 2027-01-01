@@ -46,6 +46,8 @@ function Check {
         Write-Host "PASS  $Name" -ForegroundColor Green
     } else {
         Write-Host "FAIL  $Name  $Detail" -ForegroundColor Red
+        # Annotation: visible via the public annotations API, unlike job logs.
+        Write-Host "::error::windows-stack: $Name $Detail"
         $script:Failed.Add($Name)
     }
 }
@@ -167,9 +169,16 @@ if ($accepted -and $accepted.task_id) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $state = $null
     $first = Get-Date
+    $lastState = ''
     do {
         Start-Sleep -Milliseconds 500
         try { $state = Invoke-RestMethod -Uri "$Api/api/tasks/$($accepted.task_id)" -TimeoutSec 10 } catch { Write-Host "poll: $($_.Exception.Message)" }
+        # State-change timestamps: distinguishes "never picked up" from
+        # "picked up but slow" without downloading the log artifact.
+        if ($state -and $state.state -ne $lastState) {
+            $lastState = $state.state
+            Write-Host ("info  task state -> {0} at {1:N1} s" -f $lastState, ((Get-Date) - $first).TotalSeconds)
+        }
     } until (($state -and $state.state -in @('completed', 'failed')) -or ((Get-Date) -gt $deadline))
     $took = ((Get-Date) - $first).TotalSeconds
     $detail = if ($state) { ($state | ConvertTo-Json -Compress -Depth 4) } else { 'no status' }
@@ -212,4 +221,13 @@ if ($script:Failed.Count -eq 0) {
 }
 Write-Host ("{0} check(s) failed: {1}" -f $script:Failed.Count, ($script:Failed -join '; ')) -ForegroundColor Red
 Write-Host "Logs: $Logs"
+# Log tails inline: the artifact needs permissions to download, the job log
+# at least shows the last lines of each process here.
+foreach ($logName in @('celery.err.log', 'uvicorn.err.log', 'smoke-start.out.log')) {
+    $logPath = Join-Path $Logs $logName
+    if (Test-Path $logPath) {
+        Write-Host "--- tail of $logName ---"
+        Get-Content $logPath -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+    }
+}
 exit 1

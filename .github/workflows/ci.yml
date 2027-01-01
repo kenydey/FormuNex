@@ -436,14 +436,33 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          $files = Get-ChildItem tests -Filter "test_*.py" | Sort-Object Name | ForEach-Object { "tests/$($_.Name)" }
+          # Stable-hash sharding: the old sorted-index i%8 assignment drifted
+          # every time a test file was added, so the same deterministic
+          # failures rotated across shards and looked like flakiness. A file's
+          # shard now depends only on its name.
+          $files = Get-ChildItem tests -Filter "test_*.py" | Sort-Object Name
           $mine = @()
-          for ($i = 0; $i -lt $files.Count; $i++) { if (($i % 8) -eq [int]$env:SHARD) { $mine += $files[$i] } }
+          foreach ($f in $files) {
+            $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($f.Name))
+            $bucket = [BitConverter]::ToUInt32($hash, 0) % 8
+            if ($bucket -eq [int]$env:SHARD) { $mine += "tests/$($f.Name)" }
+          }
           Write-Host "shard $env:SHARD: $($mine.Count) of $($files.Count) test files"
           # faulthandler_timeout: a test that runs longer than 60 s dumps every thread's stack into the log (it does not
           # kill it). Two tests that take 0.2 s on Linux took 122 s and 172 s here once, with nothing in the log to say why.
-          python -m pytest -m "not golden_eval" -q -p no:cacheprovider --maxfail=400 -rfE --durations=25 -o faulthandler_timeout=60 @mine
-          exit $LASTEXITCODE
+          # --timeout=300 turns a hang into a named failure instead of eating the 60-minute job.
+          python -m pytest -m "not golden_eval" -q -p no:cacheprovider --maxfail=400 -rfE --durations=25 -o faulthandler_timeout=60 --timeout=300 --junitxml="junit-shard-$env:SHARD.xml" @mine
+          $code = $LASTEXITCODE
+          python scripts/junit_failure_summary.py "junit-shard-$env:SHARD.xml" "backend-windows shard $env:SHARD"
+          exit $code
+
+      - name: Upload shard junit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-windows-junit-${{ matrix.shard }}
+          path: backend/junit-shard-${{ matrix.shard }}.xml
+          if-no-files-found: ignore
 
   # The Windows host stack as a user runs it, which no other job exercises: install.bat's launch behaviour, then
   # `start-dev.ps1 start` -> a real upload processed by `celery --pool=solo` through a real Redis -> `status` -> `stop` and
