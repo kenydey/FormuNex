@@ -121,4 +121,8 @@ def test_worker_readiness_is_read_from_the_log_celery_writes_it_to():
     only at the stdout log, so every start waited its full 60 s and then warned about a healthy worker."""
     text = RUNNER.read_text(encoding="utf-8")
     block = text[text.index("function Start-Worker"): text.index("function Start-Frontend")]
-    assert "$err" in block.split("Wait-For", 1)[1], "the readiness check does not look at the stderr log"
+    # The readiness poll (17c9d31: inline while loop replacing Wait-For so a
+    # boot-dead worker is surfaced) must scan BOTH logs for ready. - the
+    # stderr one is where celery actually writes it.
+    assert "foreach ($log in @($out, $err))" in block, "the readiness check does not look at the stderr log"
+    assert "Select-String -Path $log -Pattern 'ready\\.'" in block
