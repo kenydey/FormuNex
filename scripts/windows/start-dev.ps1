@@ -260,13 +260,25 @@ function Start-Worker {
 
     # Celery logs through the logging module, i.e. to stderr: "celery@HOST ready." lands in the .err log. Looking only at
     # the stdout log made every start wait the full 60 s and then warn about a worker that was fine.
-    $ready = Wait-For -Condition {
+    # Poll ready AND process exit: a worker that dies during boot (consumer /
+    # pidbox / pool init) otherwise looks identical to a slow start, and the
+    # fatal traceback stayed buried in the log nobody could read from CI.
+    $ready = $false
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline) {
         foreach ($log in @($out, $err)) {
-            if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'ready\.' -Quiet -ErrorAction SilentlyContinue)) { return $true }
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'ready\.' -Quiet -ErrorAction SilentlyContinue)) { $ready = $true; break }
         }
-        return $false
-    } -TimeoutSec 60 -Label 'worker'
+        if ($ready) { break }
+        $proc.Refresh()
+        if ($proc.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    }
     if ($ready) { Write-Ok "worker ready (log: $out)" }
+    elseif ($proc.HasExited) {
+        Write-Warn2 "worker exited during boot with code $($proc.ExitCode) - last lines of $err :"
+        if (Test-Path $err) { Get-Content $err -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" } }
+    }
     else { Write-Warn2 "worker not confirmed ready within 60s - inspect $out and $err" }
 }
 

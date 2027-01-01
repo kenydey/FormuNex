@@ -121,7 +121,15 @@ if (-not $env:FORMUNEX_API_AUTH_ENABLED) { $env:FORMUNEX_API_AUTH_ENABLED = 'fal
 $start = Invoke-Runner -Action 'start' -Extra @('-NoInfra', '-NoFrontend')
 Check 'start exits 0 and reaches "Stack up."' (($start.Code -eq 0) -and ($start.Text -match 'Stack up\.')) "exit code $($start.Code)"
 Check 'start needs no ELN (native ledger)' ($start.Text -notmatch 'Datalab') 'the runner still mentions Datalab'
-Check 'the worker was confirmed ready (no 60 s timeout warning)' ($start.Text -notmatch 'worker not confirmed ready') 'celery never logged "ready."'
+# Detail carries the celery.err.log tail into the ::error:: annotation: the
+# annotation is the only part readable without downloading artifacts/logs.
+$workerTail = ''
+$celeryErr = Join-Path $Logs 'celery.err.log'
+if (Test-Path $celeryErr) {
+    $workerTail = ((Get-Content $celeryErr -Tail 5 -ErrorAction SilentlyContinue) -join ' | ')
+    if ($workerTail.Length -gt 900) { $workerTail = $workerTail.Substring($workerTail.Length - 900) }
+}
+Check 'the worker was confirmed ready (no 60 s timeout warning)' (($start.Text -notmatch 'worker not confirmed ready') -and ($start.Text -notmatch 'worker exited during boot')) "celery never logged ready. tail: $workerTail"
 
 $apiPid = Get-PidFromFile -Kind 'api'
 $workerPid = Get-PidFromFile -Kind 'worker'

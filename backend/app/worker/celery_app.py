@@ -44,6 +44,9 @@ celery_app.conf.update(
     result_serializer="json",
     accept_content=["json"],
     task_track_started=True,
+    # Broker hiccup at boot must retry, never kill the worker before ready
+    # (explicit: the unset default is deprecated and version-dependent).
+    broker_connection_retry_on_startup=True,
     # P1 #28: ack after success so a killed worker redelivers in-flight work;
     # prefetch=1 avoids hoarding long DOE/KB jobs onto one busy child.
     task_acks_late=True,
@@ -123,10 +126,15 @@ from celery.signals import worker_process_init
 
 @worker_process_init.connect
 def _prewarm_ocsr(**kwargs):  # pragma: no cover - runs in the molscribe worker
-    from ..services import ocsr
+    # Prewarm must never block boot: solo pool fires worker_process_init
+    # synchronously before "ready.", so even the import is guarded.
+    try:
+        from ..services import ocsr
 
-    if ocsr.molscribe_available():
-        ocsr.prewarm_molscribe()
+        if ocsr.molscribe_available():
+            ocsr.prewarm_molscribe()
+    except Exception:  # noqa: BLE001 - prewarm is best-effort by design
+        pass
 
 
 @worker_process_init.connect
@@ -135,6 +143,9 @@ def _prewarm_predictor(**kwargs):  # pragma: no cover - runs in worker processes
     # 9-29s(thermo 数据库初始化 + rdkit)——worker_process_init 在 prefork
     # 子进程启动时触发, 预热前置使任务内的首个 predict 不付数据库初始化。
     # 幂等 + 失败静默(warm_predict 内部 guard/try)。
-    from ..services.predictor import warm_predict
+    try:
+        from ..services.predictor import warm_predict
 
-    warm_predict()
+        warm_predict()
+    except Exception:  # noqa: BLE001 - prewarm is best-effort by design
+        pass
