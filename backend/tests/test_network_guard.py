@@ -110,5 +110,5 @@ def test_install_twice_only_replaces_the_predicate():
 def test_the_fuzzer_installs_the_guard_before_it_imports_the_application():
     source = FUZZ.read_text(encoding="utf-8")
     install = source.index("_network_guard.install()")
-    assert install < source.index("import app.api._dispatch"), "an import-time client would be created unguarded"
+    assert install < source.index("import app.services.dispatch"), "an import-time client would be created unguarded"
     assert install < source.index("from app.main import app")

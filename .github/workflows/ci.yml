@@ -118,7 +118,14 @@ jobs:
         # golden_eval is the slow QA-dataset suite; everything else must pass.
         # FORMUNEX_CELERY_EAGER is set by tests/conftest.py so async endpoints
         # run in-process without a Redis service on the runner.
-        run: pytest -m "not golden_eval" -q
+        # set +e + junit summary: CI #219 backend went red with no failing
+        # name visible (logs need auth); annotations are public.
+        run: |
+          set +e
+          pytest -m "not golden_eval" -q --junitxml=backend-junit.xml
+          code=$?
+          python scripts/junit_failure_summary.py backend-junit.xml "backend"
+          exit $code
 
       - name: Rigor gate (W6-1)
         # Deterministic evals rubric over the chemistry golden Q&A set
@@ -212,7 +219,12 @@ jobs:
           pip install -e '.[dev,llm,science,optimize,pydoe,documents]' pandas
 
       - name: Run tests
-        run: pytest -m "not golden_eval" -q
+        run: |
+          set +e
+          pytest -m "not golden_eval" -q --junitxml=backend-junit.xml
+          code=$?
+          python scripts/junit_failure_summary.py backend-junit.xml "backend-newer-python ${{ matrix.python-version }}"
+          exit $code
 
   # Heavy optional engine (BayBE pulls torch/botorch). Non-blocking: it exists to
   # make the BayBE-backed suites visible instead of silently skipped, without
@@ -241,8 +253,26 @@ jobs:
 
       - name: BayBE-backed tests
         # Only the files that exercise BayBE; the full suite already runs in the
-        # blocking `backend` job.
-        run: pytest -m "not golden_eval" -q -rs $(grep -l -i "baybe" tests/test_*.py)
+        # blocking `backend` job. pip freeze + junit artifact: this job was red
+        # for weeks with no way to see which test or which resolved versions.
+        run: |
+          pip freeze | grep -iE "baybe|botorch|gpytorch|torch|pandas|numpy"
+          # set +e: default bash -eo pipefail would exit on pytest red before
+          # the summary runs; junit_failure_summary puts failing test names
+          # into ::error:: annotations (public), unlike the junit artifact.
+          set +e
+          pytest -m "not golden_eval" -q -rs --junitxml=baybe-junit.xml $(grep -l -i "baybe" tests/test_*.py)
+          code=$?
+          python scripts/junit_failure_summary.py baybe-junit.xml "backend-baybe"
+          exit $code
+
+      - name: Upload BayBE junit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-baybe-junit
+          path: backend/baybe-junit.xml
+          if-no-files-found: ignore
 
   # Optional extras the blocking job does not install: the real document parsers (pymupdf4llm / MarkItDown /
   # python-docx / python-pptx) and colour-science. Every test that needs one of them is an importorskip there, so the
@@ -425,14 +455,33 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          $files = Get-ChildItem tests -Filter "test_*.py" | Sort-Object Name | ForEach-Object { "tests/$($_.Name)" }
+          # Stable-hash sharding: the old sorted-index i%8 assignment drifted
+          # every time a test file was added, so the same deterministic
+          # failures rotated across shards and looked like flakiness. A file's
+          # shard now depends only on its name.
+          $files = Get-ChildItem tests -Filter "test_*.py" | Sort-Object Name
           $mine = @()
-          for ($i = 0; $i -lt $files.Count; $i++) { if (($i % 8) -eq [int]$env:SHARD) { $mine += $files[$i] } }
+          foreach ($f in $files) {
+            $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($f.Name))
+            $bucket = [BitConverter]::ToUInt32($hash, 0) % 8
+            if ($bucket -eq [int]$env:SHARD) { $mine += "tests/$($f.Name)" }
+          }
           Write-Host "shard $env:SHARD: $($mine.Count) of $($files.Count) test files"
           # faulthandler_timeout: a test that runs longer than 60 s dumps every thread's stack into the log (it does not
           # kill it). Two tests that take 0.2 s on Linux took 122 s and 172 s here once, with nothing in the log to say why.
-          python -m pytest -m "not golden_eval" -q -p no:cacheprovider --maxfail=400 -rfE --durations=25 -o faulthandler_timeout=60 @mine
-          exit $LASTEXITCODE
+          # --timeout=300 turns a hang into a named failure instead of eating the 60-minute job.
+          python -m pytest -m "not golden_eval" -q -p no:cacheprovider --maxfail=400 -rfE --durations=25 -o faulthandler_timeout=60 --timeout=300 --junitxml="junit-shard-$env:SHARD.xml" @mine
+          $code = $LASTEXITCODE
+          python scripts/junit_failure_summary.py "junit-shard-$env:SHARD.xml" "backend-windows shard $env:SHARD"
+          exit $code
+
+      - name: Upload shard junit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-windows-junit-${{ matrix.shard }}
+          path: backend/junit-shard-${{ matrix.shard }}.xml
+          if-no-files-found: ignore
 
   # The Windows host stack as a user runs it, which no other job exercises: install.bat's launch behaviour, then
   # `start-dev.ps1 start` -> a real upload processed by `celery --pool=solo` through a real Redis -> `status` -> `stop` and

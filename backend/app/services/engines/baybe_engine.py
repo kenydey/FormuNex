@@ -142,6 +142,42 @@ def _drop_fingerprinted_rows(df, factor_names, fingerprints, metric_names=None):
     return df[keep], int(len(keep) - sum(keep))
 
 
+def _evict_virtual_seeds(campaign, factor_names, fingerprints, metric_names, make_campaign):
+    """P2-2: rebuild ``campaign`` without the fingerprinted virtual seeds.
+
+    Returns ``(campaign, n_removed)``. Fail-open: any failure in the rebuild
+    keeps the original campaign and reports 0 removed — eviction must never
+    break a recommendation. ``make_campaign()`` returns a fresh campaign.
+    """
+    try:
+        existing = campaign.measurements
+    except Exception:  # noqa: BLE001 - fail-open
+        return campaign, 0
+    if existing is None or getattr(existing, "empty", True):
+        return campaign, 0
+    kept, removed = _drop_fingerprinted_rows(
+        existing, factor_names, fingerprints, metric_names=metric_names
+    )
+    if not removed:
+        return campaign, 0
+    try:
+        new_campaign = make_campaign()
+        if not kept.empty:
+            # campaign.measurements carries BayBE metadata columns
+            # (FitNr/BatchNr/...); a fresh campaign's add_measurements only
+            # accepts factor+target columns, so project before re-adding.
+            cols = [c for c in list(factor_names) + list(metric_names or []) if c in kept.columns]
+            new_campaign.add_measurements(kept[cols] if cols else kept)
+    except Exception as exc:  # noqa: BLE001 - fail-open per design
+        log.warning(
+            "baybe: virtual seed eviction failed (%s); keeping seed points, "
+            "recommendation continues",
+            exc,
+        )
+        return campaign, 0
+    return new_campaign, removed
+
+
 def _wrap_campaign_state(campaign_json: str, virtual_seed_fps) -> str:
     """P2-2: campaign_state 信封 —— BayBE 原生 JSON + 虚拟 seed 指纹 sidecar。
 
@@ -702,30 +738,22 @@ class BaybeCampaignEngine:
         # 因子集，只换掉 measurements。失败时 fail-open：保留虚拟点，
         # 仅记 warning（剔除失败绝不能拖死推荐）。
         if _virtual_seed_fps and _lab_points_deduped >= _VIRTUAL_SEED_EVICT_LAB_THRESHOLD:
-            try:
-                _existing_meas = campaign.measurements
-            except Exception:
-                _existing_meas = None
-            if _existing_meas is not None and not _existing_meas.empty:
-                _kept, _virtual_seed_removed = _drop_fingerprinted_rows(
-                    _existing_meas,
-                    [f.name for f in factor_list],
-                    _virtual_seed_fps,
-                    metric_names=metrics,
+            campaign, _virtual_seed_removed = _evict_virtual_seeds(
+                campaign,
+                [f.name for f in factor_list],
+                _virtual_seed_fps,
+                metrics,
+                lambda: self._new_campaign(req, objectives, wb_factors)[0],
+            )
+            if _virtual_seed_removed:
+                log.info(
+                    "baybe: evicted %d virtual seed point(s) after %d lab "
+                    "point(s) arrived; GP training set no longer contains "
+                    "predictor-seeded priors",
+                    _virtual_seed_removed,
+                    _lab_points_deduped,
                 )
-                if _virtual_seed_removed:
-                    _new_campaign, _ = self._new_campaign(req, objectives, wb_factors)
-                    if not _kept.empty:
-                        _new_campaign.add_measurements(_kept)
-                    campaign = _new_campaign
-                    log.info(
-                        "baybe: evicted %d virtual seed point(s) after %d lab "
-                        "point(s) arrived; GP training set no longer contains "
-                        "predictor-seeded priors",
-                        _virtual_seed_removed,
-                        _lab_points_deduped,
-                    )
-                    _virtual_seed_fps = []
+                _virtual_seed_fps = []
 
         if campaign_state is None and df_meas_clean.empty:
             # v13-5: 透传 requirement，冷启动 seed 也过 KG 化学门。

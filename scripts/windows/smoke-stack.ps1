@@ -46,6 +46,8 @@ function Check {
         Write-Host "PASS  $Name" -ForegroundColor Green
     } else {
         Write-Host "FAIL  $Name  $Detail" -ForegroundColor Red
+        # Annotation: visible via the public annotations API, unlike job logs.
+        Write-Host "::error::windows-stack: $Name $Detail"
         $script:Failed.Add($Name)
     }
 }
@@ -119,7 +121,15 @@ if (-not $env:FORMUNEX_API_AUTH_ENABLED) { $env:FORMUNEX_API_AUTH_ENABLED = 'fal
 $start = Invoke-Runner -Action 'start' -Extra @('-NoInfra', '-NoFrontend')
 Check 'start exits 0 and reaches "Stack up."' (($start.Code -eq 0) -and ($start.Text -match 'Stack up\.')) "exit code $($start.Code)"
 Check 'start needs no ELN (native ledger)' ($start.Text -notmatch 'Datalab') 'the runner still mentions Datalab'
-Check 'the worker was confirmed ready (no 60 s timeout warning)' ($start.Text -notmatch 'worker not confirmed ready') 'celery never logged "ready."'
+# Detail carries the celery.err.log tail into the ::error:: annotation: the
+# annotation is the only part readable without downloading artifacts/logs.
+$workerTail = ''
+$celeryErr = Join-Path $Logs 'celery.err.log'
+if (Test-Path $celeryErr) {
+    $workerTail = ((Get-Content $celeryErr -Tail 5 -ErrorAction SilentlyContinue) -join ' | ')
+    if ($workerTail.Length -gt 900) { $workerTail = $workerTail.Substring($workerTail.Length - 900) }
+}
+Check 'the worker was confirmed ready (no 60 s timeout warning)' (($start.Text -notmatch 'worker not confirmed ready') -and ($start.Text -notmatch 'worker exited during boot')) "celery never logged ready. tail: $workerTail"
 
 $apiPid = Get-PidFromFile -Kind 'api'
 $workerPid = Get-PidFromFile -Kind 'worker'
@@ -167,9 +177,16 @@ if ($accepted -and $accepted.task_id) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $state = $null
     $first = Get-Date
+    $lastState = ''
     do {
         Start-Sleep -Milliseconds 500
         try { $state = Invoke-RestMethod -Uri "$Api/api/tasks/$($accepted.task_id)" -TimeoutSec 10 } catch { Write-Host "poll: $($_.Exception.Message)" }
+        # State-change timestamps: distinguishes "never picked up" from
+        # "picked up but slow" without downloading the log artifact.
+        if ($state -and $state.state -ne $lastState) {
+            $lastState = $state.state
+            Write-Host ("info  task state -> {0} at {1:N1} s" -f $lastState, ((Get-Date) - $first).TotalSeconds)
+        }
     } until (($state -and $state.state -in @('completed', 'failed')) -or ((Get-Date) -gt $deadline))
     $took = ((Get-Date) - $first).TotalSeconds
     $detail = if ($state) { ($state | ConvertTo-Json -Compress -Depth 4) } else { 'no status' }
@@ -212,4 +229,13 @@ if ($script:Failed.Count -eq 0) {
 }
 Write-Host ("{0} check(s) failed: {1}" -f $script:Failed.Count, ($script:Failed -join '; ')) -ForegroundColor Red
 Write-Host "Logs: $Logs"
+# Log tails inline: the artifact needs permissions to download, the job log
+# at least shows the last lines of each process here.
+foreach ($logName in @('celery.err.log', 'uvicorn.err.log', 'smoke-start.out.log')) {
+    $logPath = Join-Path $Logs $logName
+    if (Test-Path $logPath) {
+        Write-Host "--- tail of $logName ---"
+        Get-Content $logPath -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+    }
+}
 exit 1

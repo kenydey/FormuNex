@@ -130,7 +130,11 @@ bo = ["botorch>=0.10", "gpytorch>=1.11", "torch>=2.2"]
 # Classic DOE designs (LHS, CCD, mixture simplex, Sobol, …).
 pydoe = ["pydoe>=0.3"]
 # Enterprise Bayesian back-end for constrained active learning.
-baybe = ["baybe>=0.14", "pandas>=2.0"]
+# Pinned below 0.16: 0.16.0 (2026-12-18) has breaking changes
+# (DiscreteExcludeConstraint replaced, measurements columns, stricter dtype
+# checks); adapt deliberately, then raise the cap. Unbounded, CI silently
+# resolved 0.16 while the real-path tests had only ever run against <=0.15.
+baybe = ["baybe>=0.15,<0.16", "pandas>=2.0"]
 # CIELAB / CIEDE2000 colorimetry. Pure Python, no GPU.
 # Activates delta_e + lab_L/a/b metrics in the predictor.
 color = ["colour-science>=0.4"]

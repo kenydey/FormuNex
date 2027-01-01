@@ -17,6 +17,7 @@ BayBE 真实路径测试用 ``pytest.importorskip("baybe")`` / ``baybe_available
 from __future__ import annotations
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -403,9 +404,15 @@ def test_botorch_engine_name_before_failure():
     assert _botorch_instance().engine == "botorch-ei"
 
 
-def test_botorch_gp_failure_warns_and_marks_degraded(caplog):
-    """沙箱无 torch：suggest() 走 except 分支（与 GP 拟合失败同一分支），
-    断言日志 + 标记 + 引擎名披露。真 GP 失败分支需有 torch 的环境复核。"""
+def test_botorch_gp_failure_warns_and_marks_degraded(caplog, monkeypatch):
+    """GP 建模失败：suggest() 走 except 分支，断言日志 + 标记 + 引擎名披露。
+
+    失败必须确定性注入，不能靠环境无 torch：backend-baybe job 装了
+    torch/botorch，常数 y 的 GP 拟合成功、不降级，本测试曾因此在该
+    job 红（CI #219）。把 botorch 子模块置 None 使 suggest 内的
+    ``from botorch... import`` 抛 ImportError——与真 GP 拟合失败同一
+    except 分支，两个环境都成立。"""
+    monkeypatch.setitem(sys.modules, "botorch.acquisition.analytic", None)
     obj = _botorch_instance()
     with caplog.at_level(logging.WARNING, logger="app.services.optimizer"):
         point = obj.suggest()
@@ -420,6 +427,7 @@ def test_botorch_gp_failure_warns_and_marks_degraded(caplog):
 
 from app.services.engines.baybe_engine import (  # noqa: E402
     _drop_fingerprinted_rows,
+    _evict_virtual_seeds,
     _measurement_fingerprints,
     _predicted_early_stop,
     _unwrap_campaign_state,
@@ -492,6 +500,57 @@ def test_drop_fingerprinted_rows_keeps_same_factor_lab_row():
     assert 500.0 not in list(kept["m"])
     assert 480.0 in list(kept["m"])
     assert 600.0 in list(kept["m"])
+
+
+def test_evict_virtual_seeds_projects_metadata_columns():
+    """campaign.measurements 带 FitNr/BatchNr 元数据列；重建时只喂因子+指标列。"""
+    import pandas as pd
+
+    df = pd.DataFrame(
+        [
+            {"x": 1.0, "m": 500.0, "FitNr": 1, "BatchNr": 1},  # 虚拟 seed
+            {"x": 3.0, "m": 600.0, "FitNr": 1, "BatchNr": 2},  # lab
+        ]
+    )
+    fps = _measurement_fingerprints(df.iloc[[0]], ["x"], ["m"])
+    added = {}
+
+    class _FakeCampaign:
+        measurements = df
+
+        def add_measurements(self, frame):
+            added["cols"] = list(frame.columns)
+            added["rows"] = len(frame)
+
+    new_campaign = _FakeCampaign()
+    out, removed = _evict_virtual_seeds(
+        _FakeCampaign(), ["x"], fps, ["m"], lambda: new_campaign
+    )
+    assert removed == 1
+    assert out is new_campaign
+    assert added == {"cols": ["x", "m"], "rows": 1}
+
+
+def test_evict_virtual_seeds_fail_open_on_rebuild_error(caplog):
+    """重建抛错（BayBE 拒收等）→ 保留原 campaign、removed=0、记 warning。
+
+    注释一直承诺 fail-open，但旧代码 add_measurements 不在 try 里，
+    剔除失败会拖死整轮推荐（backend-baybe 长期红的嫌疑点）。
+    """
+    import pandas as pd
+
+    df = pd.DataFrame([{"x": 1.0, "m": 500.0}, {"x": 3.0, "m": 600.0}])
+    fps = _measurement_fingerprints(df.iloc[[0]], ["x"], ["m"])
+    original = SimpleNamespace(measurements=df)
+
+    def _boom():
+        raise ValueError("metadata columns not allowed")
+
+    with caplog.at_level(logging.WARNING, logger="app.services.engines.baybe_engine"):
+        out, removed = _evict_virtual_seeds(original, ["x"], fps, ["m"], _boom)
+    assert out is original
+    assert removed == 0
+    assert "virtual seed eviction failed" in caplog.text
 
 
 def test_measurement_fingerprints_deterministic():

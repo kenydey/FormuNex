@@ -106,3 +106,10 @@ def test_the_strict_parser_is_installed_once_and_matches_json_for_normal_input()
     for bare in (b'{"a": NaN}', b'{"a": [1, Infinity]}', b'{"a": -Infinity}'):
         with pytest.raises(json.JSONDecodeError):
             asyncio.run(parse(bare))
+
+
+def test_an_overlong_wiki_path_is_not_found_not_a_server_error():
+    # api-fuzz seed 220: GET /api/wiki/graph/expand?path=<20000 chars> 500'd
+    # because Path.is_file() raises ENAMETOOLONG instead of returning False.
+    response = client.get("/api/wiki/graph/expand", params={"path": "a" * 20000})
+    assert response.status_code < 500, (response.status_code, response.text[:160])
