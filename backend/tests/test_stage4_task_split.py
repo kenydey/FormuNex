@@ -58,7 +58,9 @@ ALLOWED_SIBLING_EDGES = {
 
 
 def test_package_is_package_not_module_file():
-    assert tasks.__file__.endswith("tasks/__init__.py")
+    # Path.parts, not endswith("tasks/__init__.py"): __file__ uses backslashes
+    # on Windows. Anchoring the last two parts keeps the assertion as strict.
+    assert Path(tasks.__file__).parts[-2:] == ("tasks", "__init__.py")
 
 
 def test_framework_helpers_still_reachable():

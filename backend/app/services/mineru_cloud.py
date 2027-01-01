@@ -464,7 +464,11 @@ def _poll_batch(client, batch_id: str, timeout: int) -> list:
         results = client.get_batch(batch_id)
         if all(getattr(r, "state", "") in ("done", "failed") for r in results):
             return results
-        if time.monotonic() > deadline:
+        # >= not >: with a zero budget the first poll must already time out
+        # (pending kept for resume). On Windows the monotonic clock ticks at
+        # ~15.6ms, so a fast first poll can read exactly == deadline and a
+        # strict > would sleep(0) and poll again, consuming a later "done".
+        if time.monotonic() >= deadline:
             raise mineru.TimeoutError(timeout, batch_id)
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
         interval = min(interval * 2, 30.0)

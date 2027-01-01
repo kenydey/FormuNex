@@ -54,7 +54,11 @@ def test_save_prefs_atomic_0600(tmp_path, monkeypatch):
     assert out["mcp_servers"][0]["id"] == "x"
     path = tmp_path / "skills_prefs.json"
     assert path.is_file()
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    # POSIX mode bits only: Windows chmod maps just the read-only bit, so
+    # st_mode reports 0o666 there regardless (same guard as
+    # test_security_hardening). Atomicity/round-trip asserts stay unconditional.
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     # No temp files left behind, and a second save round-trips.
     assert list(tmp_path.glob(".*.tmp")) == []
     assert skills_store.load_prefs()["mcp_servers"][0]["id"] == "x"
