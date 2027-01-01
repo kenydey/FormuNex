@@ -206,6 +206,11 @@ def run(seed: int, limit: int) -> tuple[int, dict, list]:
     return sent, failures, hangs
 
 
+def _annotate(text: str) -> None:
+    esc = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error::api-fuzz: {esc}", flush=True)
+
+
 def main() -> int:
     seeds = [int(a) for a in sys.argv[1:] if not a.startswith("--")] or [1, 2, 3]
     limit = int(next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--limit=")), 12))
@@ -223,6 +228,21 @@ def main() -> int:
             print("  ", key, value)
         for hang in hangs:
             print("   HANG", hang)
+        # ::error:: annotations + step summary: job logs/artifacts need auth
+        # to read, annotations are public - without these a red fuzz job
+        # says nothing about which endpoint failed.
+        for key, value in list(failures.items())[:20]:
+            _annotate(f"seed {seed} {key[0]} {key[1]} -> {key[2]} via {value[0]} {value[1]}: {value[2]}")
+        for hang in hangs[:20]:
+            _annotate(f"seed {seed} HANG {hang}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary and (failures or hangs):
+            with open(summary, "a", encoding="utf-8") as fh:
+                fh.write(f"### api-fuzz seed {seed}: {len(failures)} failing endpoint(s), {len(hangs)} hang(s)\n\n")
+                for key, value in failures.items():
+                    fh.write(f"- `{key[0]} {key[1]}` -> {key[2]} via {value[0]} {value[1]}: {value[2]}\n")
+                for hang in hangs:
+                    fh.write(f"- HANG `{hang[0]} {hang[1]}` via {hang[2]} {hang[3]}\n")
         problems += len(failures) + len(hangs)
     return 1 if problems else 0
 

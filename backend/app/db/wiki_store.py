@@ -354,13 +354,17 @@ class WikiStore:
             return q.offset(max(0, offset)).limit(min(500, max(1, limit))).all()
 
     def read_markdown(self, path: str) -> str | None:
+        # OSError too, not just the escape ValueError: an over-long path
+        # component (fuzz: 20000-char ?path=) makes is_file() raise
+        # ENAMETOOLONG instead of returning False, which surfaced as a 500
+        # on /api/wiki/graph/expand. Unreadable == absent for every caller.
         try:
             p = self._abs(path)
-        except ValueError:
+            if not p.is_file():
+                return None
+            return p.read_text(encoding="utf-8")
+        except (ValueError, OSError):
             return None
-        if not p.is_file():
-            return None
-        return p.read_text(encoding="utf-8")
 
 
 _store: WikiStore | None = None
