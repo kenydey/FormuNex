@@ -118,7 +118,14 @@ jobs:
         # golden_eval is the slow QA-dataset suite; everything else must pass.
         # FORMUNEX_CELERY_EAGER is set by tests/conftest.py so async endpoints
         # run in-process without a Redis service on the runner.
-        run: pytest -m "not golden_eval" -q
+        # set +e + junit summary: CI #219 backend went red with no failing
+        # name visible (logs need auth); annotations are public.
+        run: |
+          set +e
+          pytest -m "not golden_eval" -q --junitxml=backend-junit.xml
+          code=$?
+          python scripts/junit_failure_summary.py backend-junit.xml "backend"
+          exit $code
 
       - name: Rigor gate (W6-1)
         # Deterministic evals rubric over the chemistry golden Q&A set
@@ -212,7 +219,12 @@ jobs:
           pip install -e '.[dev,llm,science,optimize,pydoe,documents]' pandas
 
       - name: Run tests
-        run: pytest -m "not golden_eval" -q
+        run: |
+          set +e
+          pytest -m "not golden_eval" -q --junitxml=backend-junit.xml
+          code=$?
+          python scripts/junit_failure_summary.py backend-junit.xml "backend-newer-python ${{ matrix.python-version }}"
+          exit $code
 
   # Heavy optional engine (BayBE pulls torch/botorch). Non-blocking: it exists to
   # make the BayBE-backed suites visible instead of silently skipped, without
