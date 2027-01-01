@@ -151,3 +151,12 @@ def autocomplete_cas(name: str) -> str | None:
         return chemtools._pubchem_name_to_cas(name.strip())
     except Exception:
         return None
+
+
+def check_hsp_compatibility(target, solvents) -> list[str]:
+    """配方侧可选 HSP 校验（形态 B 批 2）：target 为树脂溶解球
+    {name?,d,p,h,radius}，solvents 为配方溶剂/混合溶剂 δ 值列表
+    （调用方提供，不随包数据集）。返回警告列表，fail-open 不阻塞。"""
+    from .hsp import check_formulation_solvents
+
+    return check_formulation_solvents(target, solvents)

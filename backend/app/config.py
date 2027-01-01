@@ -910,6 +910,31 @@ class Settings(BaseSettings):
     search_round_deadline_s: float = 240
     # Wave 1 — artifact reproducibility audit as preflight check (default off).
     preflight_artifact_audit_enabled: bool = False
+    # 化学模式总闸（形态 B 批 0）：默认关。关时后端忽略请求 mode="chem"
+    # 回落普通 chat（fail-closed，零行为变化）；开时 chem 模式注入化学
+    # persona/数值纪律、工具集为化学子集，普通 chat 不再常驻化学工具
+    # schema（省 token）。关闸即回滚（无入库无迁移）。
+    chat_chem_mode_enabled: bool = False
+    # HSP 溶剂相容性工具总闸（形态 B 批 2）：默认关。开时化学工具集
+    # 增加 hsp_compatibility（Hansen RED 计算，δ 值调用方提供、
+    # 不随包溶剂数据集）；关时不提供 schema 且执行拒绝。
+    chem_hsp_enabled: bool = False
+    # OPSIN 名→结构总闸（形态 B 批 3）：默认关。开时化学工具集增加
+    # name_to_structure，chemical_lookup 无命中/空心命中时回退 OPSIN；
+    # 英文系统名经 EBI OPSIN 公共 API 解析（名称出境，卡片/工具描述
+    # 明示），中文名/商品名无效、失败诚实返回。chem_opsin_backend
+    # 为子配置：api（现行）/ jar（未打包，选它诚实失败，后续决策）。
+    chem_opsin_enabled: bool = False
+    chem_opsin_backend: str = "api"
+    # SDS 一致性校验发布门（形态 B 批 5，sdsconv 规则借鉴）：默认关。
+    # 开时 PLM 发布门 G8 对 SDS/标签做 H/P 有效性、H↔象形图↔信号词
+    # 一致性、CAS 校验位与成分行对齐校验，化学工具集增加
+    # sds_consistency_check。gate_mode 子配置默认 warn（先警告后拦截：
+    # 全部发现只记 notes/evidence 不拦发布）；回放误拦率验证后改
+    # block，确定性错误（无效 H/P、CAS 校验位错等）才拦截，一致性
+    # 类警告永不拦截。关闸即回滚。
+    plm_sds_consistency_gate_enabled: bool = False
+    plm_sds_consistency_gate_mode: str = "warn"
     # Chat native chem tool-calling (OpenAI-compatible tools → chemtools / SureChemBL / OCSR).
     chat_chem_tools_enabled: bool = True
     chat_chem_tools_max_rounds: int = 4

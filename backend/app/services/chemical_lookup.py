@@ -483,6 +483,80 @@ def _lookup_chemtools(q: str) -> dict[str, Any] | None:
     }
 
 
+def _lookup_opsin(q: str) -> dict[str, Any] | None:
+    """Last tier (形态 B 批 3, gate default off): OPSIN name→structure.
+
+    Only reached when every earlier tier missed. English systematic names
+    only; the structure is RDKit-validated inside ``opsin`` before it can
+    land here. CAS stays empty — OPSIN does not assign one, and inventing
+    it would be exactly the hollow-success failure this tier fixes.
+    Molar mass comes from the existing RDKit descriptor chain when
+    available, labelled by ``smiles_source``/``source`` as OPSIN-derived.
+    """
+    try:
+        from .opsin import name_to_structure, opsin_enabled
+
+        if not opsin_enabled():
+            return None
+        hit = name_to_structure(q)
+        if not hit:
+            return None
+        molar_mass = None
+        try:
+            from . import chemtools
+
+            props = chemtools.mol_descriptors(hit["smiles"]) or {}
+            molar_mass = _to_float(props.get("mol_wt"))
+        except Exception as exc:
+            degrade_return(logger, exc, "opsin descriptor chain failed", None)
+        return {
+            "query": q,
+            "cas": "",
+            "iupac_name": q,
+            "zh_name": _zh_from_query(q),
+            "formula": "",
+            "smiles": hit["smiles"],
+            "canonical_smiles": hit["smiles"],
+            "inchikey": hit.get("inchikey"),
+            "molar_mass": molar_mass,
+            "found": True,
+            "source": "opsin",
+            "smiles_source": "opsin",
+        }
+    except Exception as exc:
+        return degrade_return(logger, exc, "opsin lookup failed", None)
+
+
+def _enrich_hollow_hit(q: str, hit: dict[str, Any]) -> dict[str, Any]:
+    """空心成功回退: a found hit without SMILES (e.g. local_library) gets
+    an OPSIN structure for its English name when the gate is on.
+
+    The hit keeps its original ``source``; the added structure is labelled
+    ``smiles_source="opsin"`` so provenance never blurs. Ambiguous hits
+    (``found=False`` with candidates) are never enriched — OPSIN must not
+    silently pick a side. Gate off → hit returned untouched.
+    """
+    if not hit.get("found") or hit.get("smiles"):
+        return hit
+    try:
+        from .opsin import name_to_structure, opsin_enabled
+
+        if not opsin_enabled():
+            return hit
+        name = str(hit.get("iupac_name") or q or "").strip()
+        parsed = name_to_structure(name) if name else None
+        if not parsed:
+            return hit
+        hit = dict(hit)
+        hit["smiles"] = parsed["smiles"]
+        hit["canonical_smiles"] = parsed["smiles"]
+        hit["inchikey"] = parsed.get("inchikey")
+        hit["smiles_source"] = "opsin"
+        return hit
+    except Exception as exc:
+        return degrade_return(logger, exc, "opsin hollow-hit enrich failed", hit)
+
+
 def _lookup_surechembl(q: str) -> dict[str, Any] | None:
     """Tier last: SureChEMBL official API name/SMILES identification."""
     try:
@@ -496,7 +570,11 @@ def _lookup_surechembl(q: str) -> dict[str, Any] | None:
 def lookup_chemical(q: str) -> dict[str, Any]:
     """Resolve a chemical query (CN/EN name or CAS) to structured metadata."""
     key = (q or "").strip().lower()
-    cache_key = f"{key}|"
+    # OPSIN gate state is part of the cache key: toggling it must not serve
+    # a pre-gate hollow hit (or a post-gate enriched one) for 24h.
+    from .opsin import opsin_enabled
+
+    cache_key = f"{key}|opsin" if opsin_enabled() else f"{key}|"
     if not key:
         return {
             "query": q,
@@ -524,14 +602,26 @@ def lookup_chemical(q: str) -> dict[str, Any]:
         ("pubchempy", _lookup_offline_compounds),
         ("pubchem", _lookup_chemtools),
         ("surechembl", _lookup_surechembl),
+        # OPSIN last (gate default off → resolver returns None untouched,
+        # but providers_tried only lists it when actually enabled).
+        ("opsin", _lookup_opsin),
     )
     for provider_name, resolver in resolvers:
+        if provider_name == "opsin":
+            # Gate off → OPSIN is not a provider that was tried; listing
+            # it would change providers_tried for every existing caller.
+            from .opsin import opsin_enabled
+
+            if not opsin_enabled():
+                continue
         # Avoid double-counting identical provider labels in tried list.
         if provider_name not in providers_tried:
             providers_tried.append(provider_name)
         hit = resolver(q.strip())
         if hit:
-            hit = dict(hit)
+            hit = _enrich_hollow_hit(q.strip(), dict(hit))
+            if hit.get("smiles_source") == "opsin" and "opsin" not in providers_tried:
+                providers_tried.append("opsin")
             hit["providers_tried"] = list(providers_tried)
             return _cache_put(cache_key, hit)
     empty = {

@@ -964,6 +964,11 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
         from ..config import get_settings
 
         settings = get_settings()
+        # 化学模式总闸（批 0，fail-closed）：关时 chem 回落 chat，
+        # 此后所有 req.mode 读取（响应 mode 字段等）均为实际模式。
+        from ..services.chat_chem_tools import effective_chat_mode
+
+        req.mode = effective_chat_mode(req.mode, settings)
         question = req.question.strip()
         history = trim_history(req.history)
         _mark("parse")
@@ -1120,6 +1125,18 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
         except Exception as exc:  # noqa: BLE001
             logger.debug("sync memory block skipped: %s", exc)
 
+        # 化学模式 persona（批 0）：同步路径无工具循环，persona/数值
+        # 纪律经 prompt_prefix（markdown）/ prompt_prefix 参数
+        # （structured）注入；非 chem 时为 None，零行为变化。
+        chem_persona = None
+        if req.mode == "chem":
+            from ..services.chat_chem_tools import chem_mode_system_block
+
+            chem_persona = chem_mode_system_block()
+            prompt_prefix = (
+                f"{chem_persona}\n\n{prompt_prefix}" if prompt_prefix else chem_persona
+            )
+
         # QA-05：同步 paperqa 答案同样跳过数值门（与流式对齐，二选一之②）。
         is_paperqa_answer = False
         if req.response_format == "structured" and settings.chat_structured_enabled:
@@ -1129,6 +1146,7 @@ def run_chat(req: "ChatRequest", caller_id: str | None) -> ChatResponse:
                 history=history,
                 domain=req.domain,
                 settings=settings,
+                prompt_prefix=chem_persona,
             )
             if structured is not None:
                 structured = apply_assumption_to_structured(structured, clarification)
@@ -1452,6 +1470,13 @@ def _stream_answer_plan(req: "ChatRequest", settings):
     from ..services.llm import _chat_prompt
     from ..services.rag import build_store
 
+    # 化学模式总闸（批 0，fail-closed）：与 run_chat / stream 入口同
+    # 解析（幂等），plan["mode"] 与 meta 事件均为实际模式。persona
+    # 不在此注入 prompt——工具循环走 system 段、token 流回退在
+    # stream_chat_events 注入，避免双份。
+    from ..services.chat_chem_tools import effective_chat_mode
+
+    req.mode = effective_chat_mode(req.mode, settings)
     question = (req.question or "").strip()
     history = trim_history(req.history)
 
@@ -1804,6 +1829,12 @@ def _stream_done_payload(
     _web_fields = _web_done_fields(
         plan.get("web_search"), citations, plan.get("data_sources")
     )
+    # 化学模式总闸（批 0）：入口已解析 req.mode，此处再解析一次防
+    # 直调本构造器时回显未生效的 chem（幂等，chat/evidence 不变）。
+    from ..config import get_settings as _get_settings
+    from ..services.chat_chem_tools import effective_chat_mode
+
+    _effective_mode = effective_chat_mode(req.mode, _get_settings())
     payload: dict = {
         "type": "done",
         "answer": answer,
@@ -1817,7 +1848,7 @@ def _stream_done_payload(
         "rewritten_query": plan["rewritten_query"],
         "sourced_claims": claims,
         "sources_audit": sources_audit,
-        "mode": req.mode,
+        "mode": _effective_mode,
         "doi_results": doi_results,
         "citation_expand": citation_expand,
         "evidence_provenance": evidence_provenance,
@@ -1875,6 +1906,11 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
     )
 
     settings = get_settings()
+    # 化学模式总闸（批 0，fail-closed）：关时 chem 回落 chat，此后
+    # meta/done 的 mode 字段与工具门控均为实际模式。
+    from ..services.chat_chem_tools import effective_chat_mode
+
+    req.mode = effective_chat_mode(req.mode, settings)
     provider = _es(settings, "llm_provider")
     api_key = settings.get_active_api_key() or ""
 
@@ -1990,6 +2026,7 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                                     "kb_chunks_used": kb_used,
                                     "data_sources": _chart_web["data_sources"],
                                     "web_search": _chart_web["web_search"],
+                                    "mode": req.mode,
                                     "notices": _chart_web["web_notices"] or None,
                                     "clarification": plan["clarification"],
                                 }
@@ -2114,6 +2151,11 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
             if req.response_format == "structured" and settings.chat_structured_enabled:
                 from ..services.chat_structured import generate_structured_answer
 
+                _chem_persona = None
+                if req.mode == "chem":
+                    from ..services.chat_chem_tools import chem_mode_system_block
+
+                    _chem_persona = chem_mode_system_block()
                 structured, struct_err, eff_sources = await asyncio.to_thread(
                     generate_structured_answer,
                     question,
@@ -2121,6 +2163,7 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                     history=req.history,
                     domain=req.domain,
                     settings=settings,
+                    prompt_prefix=_chem_persona,
                 )
                 if structured is None:
                     # Falls through to the markdown stream below (the sync endpoint does the same).
@@ -2306,6 +2349,7 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                             "kb_chunks_used": kb_used,
                             "data_sources": _struct_web["data_sources"],
                             "web_search": _struct_web["web_search"],
+                            "mode": req.mode,
                             "structured": structured,
                             "clarification": plan["clarification"],
                             "rewritten_query": plan["rewritten_query"],
@@ -2332,9 +2376,14 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                 openai_tool_schemas,
                 run_tool_loop_events,
                 should_enable_tools,
+                should_offer_chem_tools,
             )
 
-            use_tools = should_enable_tools(provider, settings)
+            # 化学模式工具子集门控（批 0）：总闸关与现状一致；总闸开
+            # 时普通 chat 不再常驻化学工具 schema，chem 用化学子集。
+            use_tools = should_enable_tools(
+                provider, settings
+            ) and should_offer_chem_tools(req.mode, settings)
             ctx = build_tool_context(
                 structure=req.structure,
                 attachment_source_ids=list(req.attachment_source_ids or []),
@@ -2353,7 +2402,9 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                         base_url = _resolve_openai_base_url(
                             provider, _es(settings, "llm_base_url")
                         )
-                        messages = build_chat_messages(prompt=prompt, ctx=ctx)
+                        messages = build_chat_messages(
+                            prompt=prompt, ctx=ctx, mode=req.mode
+                        )
                         answer_acc = ""
                         used: list[str] = []
                         for ev in run_tool_loop_events(
@@ -2588,6 +2639,13 @@ def stream_chat_events(req: "ChatRequest", request: Request = None):
                     return
 
             # markdown 主回答 — token 流（无 tools 或 tools 失败回退）。
+            if req.mode == "chem":
+                # 化学模式 persona（批 0）：未走工具循环（provider 不
+                # 支持工具/工具禁用/循环失败回退）时在此注入，工具
+                # 循环路径已走 system 段、不会到达这里，无双份。
+                from ..services.chat_chem_tools import chem_mode_system_block
+
+                prompt = f"{chem_mode_system_block()}\n\n{prompt}"
             yield _sse({"type": "phase", "phase": "answering"})
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue(maxsize=256)

@@ -76,6 +76,26 @@ FLAG_REGISTRY: tuple[EnvFlag, ...] = (
             "主聊天每轮记录时效性问题信号与 unsupported 率基线（结构化日志，"
             "不改变回答行为；默认关，采集期开启）。",
             "agent"),
+    EnvFlag("chat_chem_mode_enabled", "化学模式（形态 B）",
+            "总闸：开启后对话框显示化学模式选项，chem 模式注入化学 persona/"
+            "数值纪律并使用化学工具子集，普通模式不再常驻化学工具 schema；"
+            "默认关，关时后端忽略 chem 回落普通聊天。",
+            "agent"),
+    EnvFlag("chem_hsp_enabled", "HSP 溶剂相容性工具",
+            "开启后化学工具集增加 hsp_compatibility（Hansen 溶解度参数"
+            "RED 相容性计算，δ 值由调用方提供、不随包溶剂数据集，"
+            "结果为模型估算）；默认关。",
+            "agent"),
+    EnvFlag("chem_opsin_enabled", "OPSIN 名→结构",
+            "开启后化学工具集增加 name_to_structure，名称查询无命中时"
+            "回退 OPSIN 解析英文系统名→SMILES（经 EBI 公共 API，名称"
+            "出境；中文名/商品名无效）；默认关。",
+            "agent", "需网络"),
+    EnvFlag("plm_sds_consistency_gate_enabled", "SDS 一致性校验发布门",
+            "开启后 PLM 发布门对 SDS/标签做 H/P 有效性、H↔象形图↔信号词"
+            "一致性、CAS 校验位校验，化学工具集增加 sds_consistency_check；"
+            "默认警告档只留痕不拦截，mode=block 后确定性错误才拦截；默认关。",
+            "chem"),
     EnvFlag("evidence_doi_verify_enabled", "Evidence DOI 校验",
             "回答中的 DOI 经 Crossref 校验；失败/撤稿关联会写入脚注警告。",
             "agent", "需网络"),

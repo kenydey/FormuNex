@@ -21,6 +21,7 @@ def generate_structured_answer(
     history: list[ChatTurn] | None = None,
     domain: str | None = None,
     settings: Settings | None = None,
+    prompt_prefix: str | None = None,
 ) -> tuple[StructuredAnswer | None, str | None, list[Evidence]]:
     """结构化问答。
 
@@ -66,6 +67,9 @@ def generate_structured_answer(
         "每条 formulation_hints.evidence_ref 必须是 citations 中的 identifier（如 kb:xxx#c0）"
         "或引用序号 [1]、[2]。不得编造证据。"
     )
+    if prompt_prefix:
+        # 化学模式 persona 等模式级规则段（批 0）；默认 None 零变化。
+        system = f"{prompt_prefix}\n\n{system}"
     ev_lines = "\n".join(
         # v7 问答-5: 统一为 8 —— citations 只取 eff_sources[:8]，
         # prompt 给 12 会导致 LLM 引用 [9]-[12] 时前端无卡片。

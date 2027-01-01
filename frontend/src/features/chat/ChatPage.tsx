@@ -15,7 +15,8 @@ import { postSse } from "@/api/stream";
 import { useUi } from "@/app/store";
 import { ErrorAlert, errorText } from "@/shared/feedback";
 import { CitationAnswer, sourceHref } from "./CitationAnswer";
-import { ChatComposerPlus, TokenPicker, filterSkills, useSkills, type ComposerSelection, type PickItem } from "./ChatComposerPlus";
+import { ChatComposerPlus, TokenPicker, filterSkills, useSkills, type ChatMode, type ComposerSelection, type PickItem } from "./ChatComposerPlus";
+import { ToolCards } from "./ToolCards";
 import { RagPrewarmBar, WikiChatModeSelector } from "./ChatToolbar";
 import { ReviewerCard } from "./Reviewer";
 import { RelatedWikiList, SaveWikiDraftButton } from "@/features/wiki";
@@ -90,6 +91,7 @@ function AssistantBody({ m, question, busy, projectId, onClarify }: {
     return (
       <div>
         {m.steps && m.steps.length > 0 && <ThinkingTimeline steps={m.steps} defaultOpen />}
+        <ToolCards cards={m.toolCards} />
         <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.7 }}>{m.content}</div>
         <Typography.Text type="secondary" data-testid="chat-phase">
           {m.phase === "tools" && m.toolStatus ? `⏳ ${m.toolStatus}` : running ? `⏳ ${stepTitle(running)}…` : t("chat.thinking_now", "思考中…")}
@@ -101,6 +103,7 @@ function AssistantBody({ m, question, busy, projectId, onClarify }: {
   return (
     <div>
       {m.steps && m.steps.length > 0 && <ThinkingTimeline steps={m.steps} />}
+      <ToolCards cards={m.toolCards} />
       {m.content ? <CitationAnswer content={m.content} citations={m.citations} /> : null}
       {m.error && <Alert type="error" showIcon message={m.error} style={{ marginTop: 8 }} />}
       {m.notices?.map((n, j) => {
@@ -189,6 +192,10 @@ export default function ChatPage() {
   // 会话级记忆（随 session context 存取），新会话不继承。
   const webGate = useEnvFlag("chat_web_search_enabled", false);
   const [webSearch, setWebSearch] = useState(false);
+  // 化学模式（形态 B）：总闸 chat_chem_mode_enabled 默认关，关时不渲染
+  // 化学选项/Switch/Tag，发送时 chem 回落 chat（后端同样 fail-closed）；
+  // 模式本身在 sel.mode，会话级记忆随 session context 存取，新会话默认普通。
+  const chemGate = useEnvFlag("chat_chem_mode_enabled", false);
   const [refs, setRefs] = useState<PickItem[]>([]);
   const [structure, setStructure] = useState<StructureResult | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -205,7 +212,7 @@ export default function ChatPage() {
   // Open the session named in the URL (unless it is the one this page just created / is showing).
   const load = useQuery({
     queryKey: ["chat", "session", routeSession], enabled: !!routeSession && routeSession !== loadedRef.current, gcTime: 0,
-    queryFn: () => call<{ history: unknown[]; context?: { web_search?: boolean } | null }>(
+    queryFn: () => call<{ history: unknown[]; context?: { web_search?: boolean; mode?: string } | null }>(
       "GET", `/api/session/load/${encodeURIComponent(routeSession!)}`),
   });
   useEffect(() => {
@@ -215,6 +222,7 @@ export default function ChatPage() {
         setSessionId(null);
         setMessages(() => []);
         setWebSearch(false);
+        setSel((s) => (s.mode === "chat" ? s : { ...s, mode: "chat" }));
       }
       return;
     }
@@ -223,6 +231,9 @@ export default function ChatPage() {
       setSessionId(routeSession);
       setMessages(() => restoreHistory(load.data.history));
       setWebSearch(load.data.context?.web_search === true);
+      const restored = load.data.context?.mode;
+      const mode: ChatMode = restored === "evidence" || restored === "chem" ? restored : "chat";
+      setSel((s) => (s.mode === mode ? s : { ...s, mode }));
     }
   }, [routeSession, load.data, busy, setMessages]);
 
@@ -256,14 +267,14 @@ export default function ChatPage() {
     if (!msgs.some((m) => !m.streaming && m.content)) return;
     try {
       await call("POST", "/api/session/save", { session_id: id, history: serializeHistory(msgs), ttl_seconds: SESSION_TTL,
-        project_id: projectId ?? undefined, title: sessionTitle(msgs), context: { web_search: webSearch } });
+        project_id: projectId ?? undefined, title: sessionTitle(msgs), context: { web_search: webSearch, mode: sel.mode } });
       loadedRef.current = id;
       if (routeSession !== id) navigate(`/knowledge/chat/${encodeURIComponent(id)}`, { replace: true });
       void qc.invalidateQueries({ queryKey: ["chat", "sessions"] });
     } catch (e) {
       message.warning(t("chat.save_failed", "会话保存失败：{{e}}", { e: errorText(e) }));
     }
-  }, [projectId, routeSession, navigate, qc, message, t, webSearch]);
+  }, [projectId, routeSession, navigate, qc, message, t, webSearch, sel.mode]);
 
   const approveMcp = useCallback((perm: NonNullable<ChatMessage["mcpPermission"]>, sid: string, msgId: string) => {
     modal.confirm({
@@ -299,7 +310,9 @@ export default function ChatPage() {
         // 深度模式: the backend runs PageIndex navigation first and reports a notice if it falls back.
         question: q, sources: [], deep, web_search: webGate && webSearch,
         project_id: projectId ?? undefined, history,
-        mode: sel.mode, selected_skills: sel.skills, selected_connectors: sel.connectors, selected_mcp_servers: sel.mcpServers,
+        // 总闸关时 chem 回落普通（与后端 fail-closed 同口径，旧会话恢复的 chem 也不外发）。
+        mode: sel.mode === "chem" && !chemGate ? "chat" : sel.mode,
+        selected_skills: sel.skills, selected_connectors: sel.connectors, selected_mcp_servers: sel.mcpServers,
         ref_doc_ids: refs.map((r) => r.id), attachment_source_ids: refs.map((r) => r.id),
         chat_session_id: sid, structure: structure ?? undefined, clarified_entities: opts.clarifiedEntities ?? [],
       }, (ev) => {
@@ -322,7 +335,7 @@ export default function ChatPage() {
       if (done.mcpPermission) approveMcp(done.mcpPermission, sid, assistantId);
       await persist(sid);
     }
-  }, [busy, sessionId, deep, webGate, webSearch, projectId, sel, refs, structure, t, setMessages, persist, approveMcp]);
+  }, [busy, sessionId, deep, webGate, webSearch, chemGate, projectId, sel, refs, structure, t, setMessages, persist, approveMcp]);
 
   const submit = () => {
     if (slashItems?.length) return pickSlash(slashItems[0]);
@@ -339,6 +352,7 @@ export default function ChatPage() {
     setMessages(() => []);
     setRefs([]);
     setWebSearch(false);
+    setSel((s) => (s.mode === "chat" ? s : { ...s, mode: "chat" }));
     navigate("/knowledge/chat");
   };
 
@@ -440,6 +454,8 @@ export default function ChatPage() {
           )}
           <Space size={[4, 4]} wrap style={{ marginTop: 8 }} data-testid="composer-selection-chips">
             {sel.mode === "evidence" && <Tag color="blue" closable onClose={() => setSel({ ...sel, mode: "chat" })}>{t("chat.mode.evidence", "文献综合")}</Tag>}
+            {chemGate && sel.mode === "chem" && <Tag color="gold" closable data-testid="chat-chem-mode-chip"
+              onClose={() => setSel({ ...sel, mode: "chat" })}>{t("chat.mode.chem", "化学")}</Tag>}
             {sel.skills.map((id) => <Tag key={`s-${id}`} closable onClose={() => setSel({ ...sel, skills: sel.skills.filter((x) => x !== id) })}>/{id}</Tag>)}
             {sel.connectors.map((id) => <Tag key={`c-${id}`} color="green" closable onClose={() => setSel({ ...sel, connectors: sel.connectors.filter((x) => x !== id) })}>{id}</Tag>)}
             {sel.mcpServers.map((id) => <Tag key={`m-${id}`} color="purple" closable onClose={() => setSel({ ...sel, mcpServers: sel.mcpServers.filter((x) => x !== id) })}>mcp:{id}</Tag>)}
@@ -453,7 +469,7 @@ export default function ChatPage() {
             {atItems && <TokenPicker title={t("chat.picker.sources", "@ 引用知识源")} items={atItems} loading={kbSources.isLoading}
               empty={t("chat.picker.no_sources", "无匹配知识源")} onPick={pickAt} />}
             <Space.Compact style={{ width: "100%" }} block>
-              <ChatComposerPlus value={sel} onChange={setSel}
+              <ChatComposerPlus value={sel} onChange={setSel} chemModeEnabled={chemGate}
                 context={{ question: draft.trim() || [...messages].reverse().find((m) => m.role === "user")?.content, projectId }}
                 onPrefill={setDraft} />
               <Upload accept="image/png,image/jpeg,image/webp" showUploadList={false}
@@ -466,7 +482,9 @@ export default function ChatPage() {
                 data-testid="chat-draft-input" maxLength={4000}
                 placeholder={sel.mode === "evidence"
                   ? t("chat.placeholder.evidence", "文献综合模式：先检索再写，结论须可追溯…")
-                  : t("chat.placeholder", "向知识库提问…（/ 选技能，@ 引用知识源，Enter 发送，Shift+Enter 换行）")}
+                  : sel.mode === "chem" && chemGate
+                    ? t("chat.placeholder.chem", "化学模式：数值须来自工具计算，结构先校验后计算…")
+                    : t("chat.placeholder", "向知识库提问…（/ 选技能，@ 引用知识源，Enter 发送，Shift+Enter 换行）")}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
@@ -486,6 +504,13 @@ export default function ChatPage() {
               <Tooltip title={t("chat.web_search.tip", "开启后本会话每轮先联网搜索再回答，引用将标注来源与日期；关闭则只用知识库")}>
                 <Space size={4}><Switch size="small" checked={webSearch} onChange={setWebSearch} data-testid="chat-web-search" />
                   {t("chat.web_search", "联网搜索")}</Space>
+              </Tooltip>
+            )}
+            {chemGate && (
+              <Tooltip title={t("chat.chem_mode.tip", "化学模式：注入化学规则并切换为化学工具子集，工具结果以卡片呈现；关闭回普通问答")}>
+                <Space size={4}><Switch size="small" checked={sel.mode === "chem"} data-testid="chat-chem-mode"
+                  onChange={(on) => setSel((s) => ({ ...s, mode: on ? "chem" : "chat" }))} />
+                  {t("chat.chem_mode", "化学模式")}</Space>
               </Tooltip>
             )}
             <Link to="/knowledge/reviews">{t("chat.review.all", "全部证据审计")}</Link>

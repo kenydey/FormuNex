@@ -68,12 +68,31 @@ export interface ChatDone {
   web_search?: WebSearchMeta | null;
 }
 
+/**
+ * One tool call rendered as a card (形态 B 批 1). ``args`` comes from the
+ * ``tool_start`` frame, ``ok``/``summary`` from ``tool_result`` (``ok``
+ * undefined while running). ``data`` is the structured tool payload when the
+ * backend sends one (``tool_result.data``: smiles / cas / properties /
+ * func_groups / similarity / hits / source …); until then the card derives
+ * its structure depiction and numeric rows from ``args`` + the summary text
+ * (see ``toolCardView`` in logic.ts) and degrades to the summary alone.
+ */
+export interface ToolCardData {
+  id: string;
+  name: string;
+  label?: string | null;
+  args?: Record<string, unknown> | null;
+  ok?: boolean;
+  summary?: string | null;
+  data?: Record<string, unknown> | null;
+}
+
 /** Frames of POST /api/chat/stream, plus ``step`` frames the page emits itself (deep-mode PageIndex pre-pass). */
 export type ChatStreamEvent =
   | { type: "phase"; phase: string }
   | { type: "meta"; kb_used: number; rewritten_query?: string | null; source_count?: number; mode?: string; web_search?: WebSearchMeta | null }
   | { type: "tool_start"; name: string; args?: Record<string, unknown>; label?: string }
-  | { type: "tool_result"; name: string; ok: boolean; summary?: string }
+  | { type: "tool_result"; name: string; ok: boolean; summary?: string; data?: Record<string, unknown> | null }
   | { type: "token"; delta: string }
   | ({ type: "done" } & ChatDone)
   | { type: "error"; message: string; code?: string }
@@ -87,6 +106,7 @@ export interface ChatMessage {
   phase?: string;
   toolStatus?: string | null;
   steps?: ThinkingStep[];
+  toolCards?: ToolCardData[];
   citations?: Evidence[];
   kbChunksUsed?: number;
   sourceCount?: number;
