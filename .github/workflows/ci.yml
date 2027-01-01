@@ -245,7 +245,14 @@ jobs:
         # for weeks with no way to see which test or which resolved versions.
         run: |
           pip freeze | grep -iE "baybe|botorch|gpytorch|torch|pandas|numpy"
+          # set +e: default bash -eo pipefail would exit on pytest red before
+          # the summary runs; junit_failure_summary puts failing test names
+          # into ::error:: annotations (public), unlike the junit artifact.
+          set +e
           pytest -m "not golden_eval" -q -rs --junitxml=baybe-junit.xml $(grep -l -i "baybe" tests/test_*.py)
+          code=$?
+          python scripts/junit_failure_summary.py baybe-junit.xml "backend-baybe"
+          exit $code
 
       - name: Upload BayBE junit
         if: always()
