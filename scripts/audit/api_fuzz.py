@@ -59,7 +59,7 @@ from tests import _network_guard  # noqa: E402
 
 _network_guard.install()  # before the app: nothing here may reach a third-party service or wait on one
 
-import app.api._dispatch as dispatch  # noqa: E402
+import app.services.dispatch as dispatch  # noqa: E402
 from app.db.database import Base, default_engine  # noqa: E402
 from app.domain.project_workspace import default_requirement  # noqa: E402
 from app.main import app  # noqa: E402
@@ -68,6 +68,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from tests.test_openapi_smoke_walk import _operations, _request_for  # noqa: E402
 
 Base.metadata.create_all(default_engine())
+# Fail loudly if dispatch moves again: a stub on the wrong module silently
+# no-ops and real eager tasks then starve the fuzzed requests (CI api-fuzz).
+assert hasattr(dispatch, "_submit_eager_background"), "dispatch stub target moved; update api_fuzz.py"
 dispatch._submit_eager_background = lambda task, payload, kind, *, task_id=None: task_id or str(uuid.uuid4())
 client = TestClient(app, raise_server_exceptions=False)
 requirement = json.loads(default_requirement().model_dump_json())
