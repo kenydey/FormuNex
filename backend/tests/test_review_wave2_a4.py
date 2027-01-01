@@ -17,6 +17,7 @@ BayBE 真实路径测试用 ``pytest.importorskip("baybe")`` / ``baybe_available
 from __future__ import annotations
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -403,9 +404,15 @@ def test_botorch_engine_name_before_failure():
     assert _botorch_instance().engine == "botorch-ei"
 
 
-def test_botorch_gp_failure_warns_and_marks_degraded(caplog):
-    """沙箱无 torch：suggest() 走 except 分支（与 GP 拟合失败同一分支），
-    断言日志 + 标记 + 引擎名披露。真 GP 失败分支需有 torch 的环境复核。"""
+def test_botorch_gp_failure_warns_and_marks_degraded(caplog, monkeypatch):
+    """GP 建模失败：suggest() 走 except 分支，断言日志 + 标记 + 引擎名披露。
+
+    失败必须确定性注入，不能靠环境无 torch：backend-baybe job 装了
+    torch/botorch，常数 y 的 GP 拟合成功、不降级，本测试曾因此在该
+    job 红（CI #219）。把 botorch 子模块置 None 使 suggest 内的
+    ``from botorch... import`` 抛 ImportError——与真 GP 拟合失败同一
+    except 分支，两个环境都成立。"""
+    monkeypatch.setitem(sys.modules, "botorch.acquisition.analytic", None)
     obj = _botorch_instance()
     with caplog.at_level(logging.WARNING, logger="app.services.optimizer"):
         point = obj.suggest()
