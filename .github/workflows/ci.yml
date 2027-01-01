@@ -241,8 +241,19 @@ jobs:
 
       - name: BayBE-backed tests
         # Only the files that exercise BayBE; the full suite already runs in the
-        # blocking `backend` job.
-        run: pytest -m "not golden_eval" -q -rs $(grep -l -i "baybe" tests/test_*.py)
+        # blocking `backend` job. pip freeze + junit artifact: this job was red
+        # for weeks with no way to see which test or which resolved versions.
+        run: |
+          pip freeze | grep -iE "baybe|botorch|gpytorch|torch|pandas|numpy"
+          pytest -m "not golden_eval" -q -rs --junitxml=baybe-junit.xml $(grep -l -i "baybe" tests/test_*.py)
+
+      - name: Upload BayBE junit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-baybe-junit
+          path: backend/baybe-junit.xml
+          if-no-files-found: ignore
 
   # Optional extras the blocking job does not install: the real document parsers (pymupdf4llm / MarkItDown /
   # python-docx / python-pptx) and colour-science. Every test that needs one of them is an importorskip there, so the
