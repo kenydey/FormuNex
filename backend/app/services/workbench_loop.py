@@ -268,6 +268,9 @@ def dispatch_loop_after_sync(
 
     task_id = _start_loop_task(
         req,
+        # Audit P1-2: the loop job belongs to the campaign's owner, so
+        # its idempotency key / task id are owner-scoped like the rest.
+        owner_id=getattr(campaign, "owner_id", None) if campaign is not None else None,
         workbench_campaign_id=workbench_campaign_id,
         campaign_state=campaign_state,
         optimize_engine=optimize_engine,
@@ -294,6 +297,7 @@ def dispatch_loop_after_sync(
 def _start_loop_task(
     requirement: Requirement,
     *,
+    owner_id: str | None = None,
     workbench_campaign_id: int,
     campaign_state: str | None = None,
     optimize_engine: str = "auto",
@@ -331,13 +335,13 @@ def _start_loop_task(
         "prior_rmse_generations": prior_rmse_generations,
     }
 
-    outbox_id = enqueue_outbox("loop", payload)
+    outbox_id = enqueue_outbox("loop", payload, owner_id=owner_id)
 
     if settings.celery_eager:
         # Register before the eager thread starts (the old order): a fast
         # RUNNING progress write must not land before registration.
         task_id = f"loop-{uuid.uuid4().hex[:16]}"
-        task_manager.register_celery_task(task_id, "loop")
+        task_manager.register_celery_task(task_id, "loop", owner_id=owner_id)
         try:
             dispatch_task(run_loop_task, payload, "loop", outbox_id=outbox_id, task_id=task_id)
         except Exception:
@@ -354,7 +358,7 @@ def _start_loop_task(
         # already saved its results.
         logger.warning("workbench loop dispatch failed: %s", exc)
         return None
-    task_manager.register_celery_task(task_id, "loop")
+    task_manager.register_celery_task(task_id, "loop", owner_id=owner_id)
     return task_id
 
 

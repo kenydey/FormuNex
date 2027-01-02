@@ -50,5 +50,6 @@ def iterate_loop(payload: LoopRequest, request: Request) -> JSONResponse:
         "budget_remaining": payload.budget_remaining,
         "seed": payload.seed,
     }
-    outbox_id = enqueue_outbox("loop", job_payload)
-    return submit(run_loop_task, job_payload, "loop", outbox_id=outbox_id, owner_id=request_owner(request))
+    owner = request_owner(request)
+    outbox_id = enqueue_outbox("loop", job_payload, owner_id=owner)
+    return submit(run_loop_task, job_payload, "loop", outbox_id=outbox_id, owner_id=owner)

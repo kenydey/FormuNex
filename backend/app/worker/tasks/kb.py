@@ -455,6 +455,8 @@ def dispatch_kb_ingest(
         "query": query,
         "domain": str(domain) if domain is not None else None,
     }
+    # System job (no submitting user): owner-less scope is intended —
+    # kb_ingest has no user-facing endpoint sharing this operation.
     outbox_id = enqueue_outbox("kb_ingest", payload)
     if get_settings().celery_eager:
         task_id = f"kbingest-{uuid.uuid4().hex[:16]}"

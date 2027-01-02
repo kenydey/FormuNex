@@ -102,10 +102,11 @@ class _OutboxTask(celery_app.Task):
             return super().__call__(*args, **kwargs)
         from ...db.outbox_store import heartbeat
 
-        with heartbeat(self.outbox_operation, self._payload_of(args, kwargs)):
+        with heartbeat(self.outbox_operation, self._payload_of(args, kwargs),
+                       task_id=getattr(self.request, "id", None)):  # audit P1-2: owner-scoped rows close by id
             return super().__call__(*args, **kwargs)
 
-    def _mark_outbox_done(self, args, kwargs) -> None:
+    def _mark_outbox_done(self, args, kwargs, task_id: str | None = None) -> None:
         if not self.outbox_operation:
             return
         payload = self._payload_of(args, kwargs)
@@ -113,9 +114,10 @@ class _OutboxTask(celery_app.Task):
             return
         from ...db.outbox_store import record_done
 
-        record_done(self.outbox_operation, payload)
+        record_done(self.outbox_operation, payload, task_id=task_id)
 
-    def _mark_outbox_failed(self, args, kwargs, exc: BaseException | None) -> None:
+    def _mark_outbox_failed(self, args, kwargs, exc: BaseException | None,
+                            task_id: str | None = None) -> None:
         if not self.outbox_operation:
             return
         payload = self._payload_of(args, kwargs)
@@ -129,13 +131,13 @@ class _OutboxTask(celery_app.Task):
         summary = ""
         if exc is not None:
             summary = f"{type(exc).__name__}: {exc}"
-        record_failed(self.outbox_operation, payload, summary[:500])
+        record_failed(self.outbox_operation, payload, summary[:500], task_id=task_id)
 
     def on_success(self, retval, task_id, args, kwargs):
-        self._mark_outbox_done(args, kwargs)
+        self._mark_outbox_done(args, kwargs, task_id=task_id)
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):
-        self._mark_outbox_failed(args, kwargs, exc)
+        self._mark_outbox_failed(args, kwargs, exc, task_id=task_id)
 
 
 
@@ -259,11 +261,19 @@ class TaskManager:
         ``queued`` over the finished task's progress meta and snapshot, so the upload sat at "queued" for good although
         its result was stored (seen once on a Windows runner as a 30 s poll that never saw the task end).
         """
-        # owner 优先来自显式参数，否则沿用已有记录
-        if owner_id is None:
-            owner_id = self._owners.get(task_id)
-        self._remember(task_id, kind, owner_id)
+        # Audit P1-2 (defense in depth): a task already owned by a real
+        # owner never changes owner on re-registration. The owner-scoped
+        # idempotency key stops two users sharing a task id in the first
+        # place; this stops any remaining shared-id path (system jobs,
+        # legacy rows) from transferring the task to the second caller
+        # and locking the first out via assert_owner.
         existing = load_persisted_task(task_id)
+        known_owner = self._owners.get(task_id) or (existing.owner_id if existing else None)
+        if known_owner and known_owner != "default" and owner_id != known_owner:
+            owner_id = known_owner
+        elif owner_id is None:
+            owner_id = known_owner
+        self._remember(task_id, kind, owner_id)
         if existing and existing.state in (TaskState.completed, TaskState.failed, TaskState.cancelled):
             return
         from ..task_progress import get_task_meta

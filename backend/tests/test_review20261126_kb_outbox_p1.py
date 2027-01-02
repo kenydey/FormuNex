@@ -42,11 +42,11 @@ def test_kb_ingest_task_marks_outbox_done_and_failed(monkeypatch):
     failed: dict = {}
     monkeypatch.setattr(
         outbox_store, "record_done",
-        lambda operation, p: done.setdefault("args", (operation, p)) or True,
+        lambda operation, p, **kw: done.setdefault("args", (operation, p)) or True,
     )
     monkeypatch.setattr(
         outbox_store, "record_failed",
-        lambda operation, p, summary: failed.setdefault("args", (operation, p, summary)) or True,
+        lambda operation, p, summary, **kw: failed.setdefault("args", (operation, p, summary)) or True,
     )
     payload = {"probe": "kb_ingest"}
     worker_tasks.run_kb_ingest_task.on_success(None, "tid-1", (payload,), {})

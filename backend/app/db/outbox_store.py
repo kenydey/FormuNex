@@ -117,24 +117,90 @@ def canonicalize(obj: Any, *, sort_paths: frozenset[tuple[str, ...]] = frozenset
     return walk(obj, ())
 
 
-def idempotency_key(operation: str, payload: dict) -> str:
-    """Content-addressed key: sha256 of the operation plus canonical payload.
+def idempotency_key(operation: str, payload: dict, owner_id: str | None = None) -> str:
+    """Content-addressed key: sha256 of operation + owner + canonical payload.
 
-    Deterministic from ``(operation, payload)`` alone, so the worker can
-    recompute it from the payload it received to find its own outbox row.
+    Audit P1-2 (2027-01-01): the key used to be owner-blind, so two
+    users submitting the same payload (an identical search query is
+    enough) shared one outbox row and one task_id — the second caller
+    reused the first's task and ``register_celery_task`` overwrote its
+    owner, locking the first user out of their own result. A real owner
+    (JWT login / multi-user token) is now part of the hash, so each
+    owner gets their own row and task id for the same payload.
+
+    The owner-less / ``"default"`` scope (service key, single-user,
+    system jobs) keeps the legacy hash unchanged: those rows are the
+    grandfather scope every caller may already reach, and the worker's
+    payload-only recomputation below still finds them. Owner-scoped
+    rows are closed by task_id instead (the dispatch kernel records
+    the id on the row before publishing), never by payload recompute —
+    that would match another owner's identical-payload row.
 
     Only the operation's declared order-insensitive lists are sorted
-    (SR-087); everything else keeps its order. One-time consequence:
-    rows keyed before this change from an unsorted list no longer match
-    a resubmission — those old keys were the collision bug itself, so
-    the new row is the correct outcome, not a duplicate.
+    (SR-087); everything else keeps its order. One-time consequence,
+    as with SR-087: a pre-fix row keyed without its owner no longer
+    matches its owner's resubmission and a fresh row is created; the
+    old row finishes / is recovered under at-least-once semantics.
     """
-    data = {
+    data: dict[str, Any] = {
         "op": operation,
         "payload": canonicalize(payload, sort_paths=_ORDER_INSENSITIVE_LISTS.get(operation, frozenset())),
     }
+    if owner_id and owner_id != "default":
+        data["owner"] = owner_id
     raw = json.dumps(data, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _apply_mark(session: Session, operation: str, payload: dict,
+                task_id: str | None, values: dict) -> bool:
+    """Apply *values* to the in-flight row a worker mark belongs to.
+
+    Audit P1-2 addressing, in order:
+
+    1. By task_id — the dispatch kernel records the id on the row
+       before publishing, so this is the normal path and the only one
+       that can close an owner-scoped row.
+    2. If no row carries that id, the execution bypassed the kernel
+       (direct ``apply`` / recovery ``.delay()`` of a row that never
+       got an id). Fall back to the payload key, but only onto a row
+       that is still unclaimed (no task_id recorded) and owner-less /
+       ``"default"``: an owner-scoped row's key differs so it cannot
+       match, and a claimed row belongs to a recorded execution, not
+       to this one. Without a task_id at all (legacy callers) the
+       payload key keeps its old meaning.
+    """
+    inflight = TaskOutbox.status.in_([STATUS_PENDING, STATUS_CLAIMED])
+    if task_id:
+        result = session.execute(
+            update(TaskOutbox)
+            .where(TaskOutbox.task_id == task_id, inflight)
+            .values(**values)
+        )
+        if result.rowcount:
+            return True
+        result = session.execute(
+            update(TaskOutbox)
+            .where(
+                TaskOutbox.operation == operation,
+                TaskOutbox.idempotency_key == idempotency_key(operation, payload),
+                TaskOutbox.task_id.is_(None),
+                (TaskOutbox.owner_id.is_(None)) | (TaskOutbox.owner_id == "default"),
+                inflight,
+            )
+            .values(**values)
+        )
+        return bool(result.rowcount)
+    result = session.execute(
+        update(TaskOutbox)
+        .where(
+            TaskOutbox.operation == operation,
+            TaskOutbox.idempotency_key == idempotency_key(operation, payload),
+            inflight,
+        )
+        .values(**values)
+    )
+    return bool(result.rowcount)
 
 
 def enqueue(
@@ -210,31 +276,22 @@ def enqueue(
     return row.id, status
 
 
-def mark_done(session: Session, operation: str, payload: dict) -> bool:
+def mark_done(session: Session, operation: str, payload: dict, *, task_id: str | None = None) -> bool:
     """Completion mark: flip the row for *operation* × *payload* to ``DONE``.
 
     Only in-flight rows (``PENDING`` / ``CLAIMED``) change; a row already
     ``DONE`` / ``DEAD`` / ``CONFIRMED`` is left alone. The caller owns the
     commit. Returns True when a row was updated.
     """
-    result = session.execute(
-        update(TaskOutbox)
-        .where(
-            TaskOutbox.operation == operation,
-            TaskOutbox.idempotency_key == idempotency_key(operation, payload),
-            TaskOutbox.status.in_([STATUS_PENDING, STATUS_CLAIMED]),
-        )
-        .values(
-            status=STATUS_DONE,
-            claimed_by=None,
-            claimed_at=None,
-            updated_at=_utcnow(),
-        )
-    )
-    return bool(result.rowcount)
+    return _apply_mark(session, operation, payload, task_id, {
+        "status": STATUS_DONE,
+        "claimed_by": None,
+        "claimed_at": None,
+        "updated_at": _utcnow(),
+    })
 
 
-def record_done(operation: str, payload: dict) -> bool:
+def record_done(operation: str, payload: dict, *, task_id: str | None = None) -> bool:
     """Completion mark in its own transaction. Never raises.
 
     Called by the worker once a task reached a final state, so crash recovery
@@ -246,13 +303,14 @@ def record_done(operation: str, payload: dict) -> bool:
         from .session_utils import commit_session
 
         with commit_session(default_session_factory()) as session:
-            return mark_done(session, operation, payload)
+            return mark_done(session, operation, payload, task_id=task_id)
     except Exception:
         logger.exception("outbox mark_done failed (non-fatal)")
         return False
 
 
-def mark_failed(session: Session, operation: str, payload: dict, error: str | None = None) -> bool:
+def mark_failed(session: Session, operation: str, payload: dict, error: str | None = None,
+                *, task_id: str | None = None) -> bool:
     """Failure mark in the caller's transaction (stage 0 / SR-002 stopgap).
 
     Mirrors :func:`mark_done` but lands the row in FAILED with a short
@@ -261,32 +319,24 @@ def mark_failed(session: Session, operation: str, payload: dict, error: str | No
     rows (``PENDING`` / ``CLAIMED``) change; an already terminal row is
     left alone. The caller owns the commit. Returns True when updated.
     """
-    result = session.execute(
-        update(TaskOutbox)
-        .where(
-            TaskOutbox.operation == operation,
-            TaskOutbox.idempotency_key == idempotency_key(operation, payload),
-            TaskOutbox.status.in_([STATUS_PENDING, STATUS_CLAIMED]),
-        )
-        .values(
-            status=STATUS_FAILED,
-            error=(error or "")[:500] or None,
-            claimed_by=None,
-            claimed_at=None,
-            updated_at=_utcnow(),
-        )
-    )
-    return bool(result.rowcount)
+    return _apply_mark(session, operation, payload, task_id, {
+        "status": STATUS_FAILED,
+        "error": (error or "")[:500] or None,
+        "claimed_by": None,
+        "claimed_at": None,
+        "updated_at": _utcnow(),
+    })
 
 
-def record_failed(operation: str, payload: dict, error: str | None = None) -> bool:
+def record_failed(operation: str, payload: dict, error: str | None = None,
+                  *, task_id: str | None = None) -> bool:
     """Failure mark in its own transaction. Never raises (mirrors record_done)."""
     try:
         from .database import default_session_factory
         from .session_utils import commit_session
 
         with commit_session(default_session_factory()) as session:
-            return mark_failed(session, operation, payload, error)
+            return mark_failed(session, operation, payload, error, task_id=task_id)
     except Exception:
         logger.exception("outbox mark_failed failed (non-fatal)")
         return False
@@ -381,7 +431,7 @@ def close_terminal_row(outbox_id: str | None, terminal_state: str, task_id: str,
 HEARTBEAT_INTERVAL_S = 60.0
 
 
-def touch(operation: str, payload: dict) -> bool:
+def touch(operation: str, payload: dict, *, task_id: str | None = None) -> bool:
     """Refresh ``updated_at`` of the in-flight row for *operation* × *payload*.
 
     Own transaction, never raises: a missed beat must not fail the job it is watching.
@@ -392,16 +442,8 @@ def touch(operation: str, payload: dict) -> bool:
         from .session_utils import commit_session
 
         with commit_session(default_session_factory()) as session:
-            result = session.execute(
-                update(TaskOutbox)
-                .where(
-                    TaskOutbox.operation == operation,
-                    TaskOutbox.idempotency_key == idempotency_key(operation, payload),
-                    TaskOutbox.status.in_([STATUS_PENDING, STATUS_CLAIMED]),
-                )
-                .values(updated_at=_utcnow())
-            )
-            return bool(result.rowcount)
+            return _apply_mark(session, operation, payload, task_id,
+                               {"updated_at": _utcnow()})
     except Exception as exc:
         logger.warning("outbox heartbeat failed (non-fatal): %s", exc)
         return False
@@ -409,7 +451,8 @@ def touch(operation: str, payload: dict) -> bool:
 
 @contextmanager
 def heartbeat(
-    operation: str, payload: Any, interval_s: float | None = None
+    operation: str, payload: Any, interval_s: float | None = None,
+    *, task_id: str | None = None,
 ) -> Iterator[None]:
     """Keep the outbox row's ``updated_at`` fresh while the wrapped job runs.
 
@@ -424,9 +467,9 @@ def heartbeat(
     stop = threading.Event()
 
     def _beat() -> None:
-        touch(operation, payload)
+        touch(operation, payload, task_id=task_id)
         while not stop.wait(interval):
-            touch(operation, payload)
+            touch(operation, payload, task_id=task_id)
 
     thread = threading.Thread(target=_beat, name="outbox-heartbeat", daemon=True)
     thread.start()
