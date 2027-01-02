@@ -199,6 +199,7 @@ def _strip_wiki_source_ids(source_id: str) -> int:
                     source_ids=new_ids,
                     flags=flags,
                     replace_source_ids=True,
+                    project_id=row.project_id,
                 )
                 touched += 1
                 continue
@@ -213,6 +214,7 @@ def _strip_wiki_source_ids(source_id: str) -> int:
             source_ids=new_ids,
             flags=list(row.flags or []) + (["stale"] if not new_ids else []),
             replace_source_ids=True,
+            project_id=row.project_id,
         )
         touched += 1
     return touched

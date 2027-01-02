@@ -118,15 +118,16 @@ class WikiStore:
                 else:
                     merged_sources = list(dict.fromkeys([*(row.source_ids or []), *incoming]))
 
-                # P0-2: adopt project scope when the row has none; refuse
-                # cross-project path collision (fail-closed — see 0033).
-                if scoped_project is not None and not row.project_id:
-                    row.project_id = scoped_project
-                elif (
-                    scoped_project is not None
-                    and row.project_id
-                    and row.project_id != scoped_project
-                ):
+                # KB26-04: existing page may only be written by its exact
+                # scope. Previously (a) a caller omitting project_id could
+                # overwrite any project's page, and (b) a project compile
+                # "adopted" a global page, after which every other project
+                # collided on the same path forever. Both are refused
+                # fail-closed; maintenance callers editing a page in place
+                # pass row.project_id explicitly, and compile resolves a
+                # scoped fallback path instead of claiming the canonical
+                # one.
+                if (row.project_id or None) != scoped_project:
                     raise WikiProjectCollisionError(
                         f"wiki path {rel!r} belongs to project {row.project_id!r}, "
                         f"not {scoped_project!r}; refusing to overwrite"

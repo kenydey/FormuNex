@@ -290,6 +290,7 @@ def apply_broken_fix(
         markdown=new_md,
         source_ids=list(row.source_ids or []),
         flags=list(row.flags or []),
+        project_id=row.project_id,
     )
     flags = lint_and_persist(path)
     return {
@@ -607,6 +608,7 @@ def lint_and_persist(
                 markdown=new_md,
                 source_ids=list(row.source_ids or []),
                 flags=merged,
+                project_id=row.project_id,
             )
             return merged
     # No front-matter — still persist flags on row
@@ -619,6 +621,7 @@ def lint_and_persist(
         markdown=md,
         source_ids=list(row.source_ids or []),
         flags=merged,
+        project_id=row.project_id,
     )
     return merged
 

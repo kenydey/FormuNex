@@ -333,7 +333,10 @@ def build_doe(
     from ..services import kb_index
 
     try:
-        kb_hints = kb_index.doe_parameter_hints([f.name for f in plan.factors])
+        kb_hints = kb_index.doe_parameter_hints(
+            [f.name for f in plan.factors],
+            project_id=(getattr(req, "project_id", None) or "").strip() or None,
+        )
     except Exception as exc:  # noqa: BLE001
         import logging
 

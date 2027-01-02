@@ -11,15 +11,20 @@ def suggest_factors(req: Requirement) -> list[FactorCandidate]:
     levers = resolve_levers(req, req.active_formulation)
     factors = levers_to_doe_factors(levers)
     kb_space = kb_index.aggregate_parameter_space()
-    hints = kb_index.doe_parameter_hints([f.name for f in factors])
+    project_id = (getattr(req, "project_id", None) or "").strip() or None
+    hints = kb_index.doe_parameter_hints(
+        [f.name for f in factors], project_id=project_id
+    )
 
     wiki_bounds: list[dict] = []
     wiki_notes: list[str] = []
     try:
         from .wiki.constraints import wiki_doe_hint_lines, wiki_parameter_bounds
 
-        wiki_bounds = wiki_parameter_bounds()
-        wiki_notes = wiki_doe_hint_lines([f.name for f in factors])
+        wiki_bounds = wiki_parameter_bounds(project_id=project_id)
+        wiki_notes = wiki_doe_hint_lines(
+            [f.name for f in factors], project_id=project_id
+        )
     except Exception:
         wiki_bounds = []
         wiki_notes = []

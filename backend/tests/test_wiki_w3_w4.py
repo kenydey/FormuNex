@@ -217,7 +217,7 @@ def test_factor_suggest_wiki_bounds(wiki_env, monkeypatch):
     monkeypatch.setattr(fs, "resolve_levers", lambda *a, **k: [])
     monkeypatch.setattr(fs, "levers_to_doe_factors", lambda *a, **k: [_F()])
     monkeypatch.setattr(fs.kb_index, "aggregate_parameter_space", lambda: {})
-    monkeypatch.setattr(fs.kb_index, "doe_parameter_hints", lambda names: [])
+    monkeypatch.setattr(fs.kb_index, "doe_parameter_hints", lambda names, **kw: [])
 
     req = Requirement.model_validate(
         {

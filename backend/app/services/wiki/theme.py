@@ -31,6 +31,7 @@ def compile_theme(
     system_key: str | None = None,
     topic: str | None = None,
     use_llm: bool = True,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile a system-overview theme page under ``themes/``.
 
@@ -48,14 +49,24 @@ def compile_theme(
         return {"ok": False, "error": "system_key or topic required"}
 
     store = get_wiki_store()
+    # KB26-04: theme aggregation is scope-bound — a global theme must not
+    # fold a project's L1 pages (bounds excerpt, source_ids) into a page
+    # every project can read, and vice versa.
+    scope = (project_id or "").strip() or None
     sys_rel = system_path(key)
-    sys_md = store.read_markdown(sys_rel) or ""
-    sys_meta, sys_body = parse_front_matter(sys_md)
     sys_row = store.get_by_path(sys_rel)
+    if sys_row is not None and (sys_row.project_id or None) != scope:
+        sys_row = None
+        sys_md = ""
+    else:
+        sys_md = store.read_markdown(sys_rel) or "" if sys_row else ""
+    sys_meta, sys_body = parse_front_matter(sys_md)
 
     # Collect related L1 pages by keyword overlap in title/norm_key.
     related = []
-    for row in store.list_pages(limit=200):
+    for row in store.list_pages(limit=200, project_id=scope):
+        if (row.project_id or None) != scope:
+            continue
         if row.kind == "theme":
             continue
         blob = f"{row.title} {row.norm_key} {row.path}".lower()
@@ -152,6 +163,15 @@ def compile_theme(
         extra_meta=extra,
     )
     path = theme_path(key)
+    existing_theme = store.get_by_path(path)
+    if existing_theme is not None and (existing_theme.project_id or None) != scope:
+        # Canonical theme path owned by another scope: write the scoped
+        # fallback instead of claiming/overwriting it (KB26-04).
+        import hashlib as _hashlib
+
+        digest = _hashlib.sha256((scope or "global").encode("utf-8")).hexdigest()[:8]
+        segment = f"project-{safe_key(scope, limit=40)}-{digest}" if scope else "global"
+        path = f"themes/{segment}/system-{key}.md"
     store.upsert_page(
         path=path,
         kind="theme",
@@ -162,6 +182,7 @@ def compile_theme(
         source_ids=source_ids,
         flags=["unreviewed"],
         replace_source_ids=True,
+        project_id=scope,
     )
     return {
         "ok": True,

@@ -1,7 +1,8 @@
 """P0-2: wiki page project isolation.
 
-- ``upsert_page`` stamps ``project_id``; legacy NULL rows are adopted on
-  update; cross-project path collisions raise (fail-closed).
+- ``upsert_page`` stamps ``project_id``; KB26-04: an existing page may
+  only be written by its exact scope — no adoption of global pages, no
+  unscoped overwrite of project pages (fail-closed).
 - ``list_pages`` / ``search_wiki`` / ``blend_wiki_evidence`` /
   ``search_wiki_embedded`` filter by ``project_id`` so chat never blends
   another project's compiled knowledge.
@@ -103,21 +104,26 @@ def test_upsert_stamps_project_id(wiki_env):
     assert legacy.project_id is None
 
 
-def test_update_adopts_project_id_when_null(wiki_env):
+def test_update_does_not_adopt_global_page(wiki_env):
+    """KB26-04: a project write must not claim a global page (previously
+    the first writer adopted it and every other project then collided
+    on the path forever)."""
     _seed(wiki_env)
-    wiki_env.upsert_page(
-        path="materials/legacy.md",
-        kind="material",
-        title="Legacy v2",
-        norm_key="legacy",
-        entity_id="material:legacy",
-        markdown=_md("Legacy", "历史遗留页面更新。"),
-        source_ids=["s3"],
-        project_id="proj-A",
-    )
+    with pytest.raises(WikiProjectCollisionError, match="belongs to project"):
+        wiki_env.upsert_page(
+            path="materials/legacy.md",
+            kind="material",
+            title="Legacy v2",
+            norm_key="legacy",
+            entity_id="material:legacy",
+            markdown=_md("Legacy", "历史遗留页面更新。"),
+            source_ids=["s3"],
+            project_id="proj-A",
+        )
     row = wiki_env.get_by_path("materials/legacy.md")
     assert row is not None
-    assert row.project_id == "proj-A"
+    assert row.project_id is None
+    assert "历史遗留页面" in (wiki_env.read_markdown("materials/legacy.md") or "")
 
 
 def test_cross_project_path_collision_refuses(wiki_env):

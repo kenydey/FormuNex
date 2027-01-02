@@ -274,3 +274,152 @@ def test_colbert_true_branch_drops_unknown_and_cross_project(
         source_types=["local"],
     )
     assert {h.doc_id for h in hits_a} == {"a.pdf"}
+
+
+# ── KB26-04: wiki upsert exact-scope + compile fallback path ────────────
+
+
+def _wiki_md(title, summary, **kw):
+    from app.services.wiki.schema import dump_page
+
+    return dump_page(
+        kind=kw.pop("kind", "material"),
+        title=title,
+        entity_id=f"material:{title}",
+        norm_key=title.lower(),
+        source_ids=["s1"],
+        summary=summary,
+        **kw,
+    )
+
+
+def test_wiki_upsert_unscoped_cannot_overwrite_project_page(db_factory):
+    from app.db.wiki_store import WikiProjectCollisionError, get_wiki_store
+
+    wiki = get_wiki_store()
+    wiki.upsert_page(
+        path="materials/epoxy-a.md",
+        kind="material",
+        title="Epoxy A",
+        norm_key="epoxy a",
+        entity_id="material:epoxy-a",
+        markdown=_wiki_md("Epoxy A", "项目甲秘密配方。"),
+        source_ids=["s1"],
+        project_id="p-a",
+    )
+    # No project_id (review/lint style callers before the fix) must refuse.
+    with pytest.raises(WikiProjectCollisionError):
+        wiki.upsert_page(
+            path="materials/epoxy-a.md",
+            kind="material",
+            title="Epoxy A",
+            norm_key="epoxy a",
+            entity_id="material:epoxy-a",
+            markdown=_wiki_md("Epoxy A", "被覆盖。"),
+            source_ids=["s1"],
+        )
+    assert "项目甲秘密配方" in (wiki.read_markdown("materials/epoxy-a.md") or "")
+    # Exact-scope maintenance write still works.
+    wiki.upsert_page(
+        path="materials/epoxy-a.md",
+        kind="material",
+        title="Epoxy A",
+        norm_key="epoxy a",
+        entity_id="material:epoxy-a",
+        markdown=_wiki_md("Epoxy A", "项目甲更新。"),
+        source_ids=["s1"],
+        project_id="p-a",
+    )
+    assert "项目甲更新" in (wiki.read_markdown("materials/epoxy-a.md") or "")
+
+
+def test_wiki_compile_second_project_gets_own_page(db_factory, monkeypatch):
+    """Same material compiled by two projects: second project gets a
+    scoped fallback page, first project's page/evidence untouched, and
+    the global page is never claimed."""
+    from app.db.wiki_store import get_wiki_store
+    from app.services.wiki.compile import _resolve_scoped_path
+
+    wiki = get_wiki_store()
+    wiki.upsert_page(
+        path="materials/epoxy.md",
+        kind="material",
+        title="Epoxy",
+        norm_key="epoxy",
+        entity_id="material:epoxy",
+        markdown=_wiki_md("Epoxy", "全局环氧页。"),
+        source_ids=["s-g"],
+    )
+    path_a, md_a = _resolve_scoped_path(wiki, "materials/epoxy.md", "p-a")
+    assert path_a != "materials/epoxy.md" and md_a is None
+    wiki.upsert_page(
+        path=path_a,
+        kind="material",
+        title="Epoxy",
+        norm_key="epoxy",
+        entity_id="material:epoxy",
+        markdown=_wiki_md("Epoxy", "项目甲环氧页。"),
+        source_ids=["s-a"],
+        project_id="p-a",
+    )
+    # Same project resolves to its own page with its markdown.
+    again, md_again = _resolve_scoped_path(wiki, "materials/epoxy.md", "p-a")
+    assert again == path_a and "项目甲" in (md_again or "")
+    # Other project gets a different fallback, no evidence bleed.
+    path_b, md_b = _resolve_scoped_path(wiki, "materials/epoxy.md", "p-b")
+    assert path_b not in ("materials/epoxy.md", path_a) and md_b is None
+    # Global scope keeps the canonical page.
+    path_g, md_g = _resolve_scoped_path(wiki, "materials/epoxy.md", None)
+    assert path_g == "materials/epoxy.md" and "全局" in (md_g or "")
+
+
+# ── KB26-03: wiki DOE constraints project scope ─────────────────────────
+
+
+def test_wiki_doe_constraints_project_scope(db_factory, monkeypatch):
+    monkeypatch.setenv("FORMUNEX_WIKI_ENABLED", "true")
+    monkeypatch.setenv("FORMUNEX_WIKI_DOE_CONSTRAINTS", "true")
+    get_settings.cache_clear()
+    from app.db.wiki_store import get_wiki_store
+    from app.services.wiki.constraints import wiki_forbidden, wiki_parameter_bounds
+
+    wiki = get_wiki_store()
+    wiki.upsert_page(
+        path="systems/cure-temp-a.md",
+        kind="system",
+        title="cure_temp",
+        norm_key="cure-temp",
+        entity_id="system:cure-temp",
+        markdown=_wiki_md(
+            "cure_temp",
+            "项目甲固化温度。",
+            kind="system",
+            bounds=[{"name": "cure_temp", "min": 80, "max": 120, "unit": "C"}],
+            forbidden=["cure_temp > 120 C 项目甲禁区"],
+        ),
+        source_ids=["s-a"],
+        project_id="p-a",
+    )
+    wiki.upsert_page(
+        path="systems/cure-temp-g.md",
+        kind="system",
+        title="cure_temp",
+        norm_key="cure-temp",
+        entity_id="system:cure-temp",
+        markdown=_wiki_md(
+            "cure_temp",
+            "全局固化温度。",
+            kind="system",
+            bounds=[{"name": "cure_temp", "min": 60, "max": 150, "unit": "C"}],
+        ),
+        source_ids=["s-g"],
+    )
+
+    def bound_maxes(**kw):
+        return {b["max"] for b in wiki_parameter_bounds(**kw)}
+
+    assert bound_maxes(project_id="p-a") == {120, 150}
+    assert bound_maxes(project_id="p-b") == {150}
+    assert bound_maxes() == {150}
+    assert {f["text"] for f in wiki_forbidden(project_id="p-b")} == set()
+    assert wiki_forbidden(project_id="p-a")

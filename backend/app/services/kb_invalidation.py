@@ -307,6 +307,7 @@ def _layer_wiki(source_id: str, reason: str, new_hash: str) -> dict[str, Any]:
             source_ids=new_ids,
             flags=flags,
             replace_source_ids=True,
+            project_id=row.project_id,
         )
         swept += 1
         blocks_removed += int(removed)
