@@ -287,11 +287,14 @@ def augment_with_web(
         finally:
             _search_semaphore.release()
 
+    # 不用 with：其 __exit__ 做 shutdown(wait=True)，会把超时等待抵消到
+    # provider 调用真正结束（审核批1#22）。超时即降级返回；孤儿线程仍受
+    # _search_semaphore 并发上限约束，结束后自行退出。
+    executor = _cf.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="chat-web-search"
+    )
     try:
-        with _cf.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="chat-web-search"
-        ) as ex:
-            hits = ex.submit(_call).result(timeout=max(timeout, 0.1))
+        hits = executor.submit(_call).result(timeout=max(timeout, 0.1))
     except _cf.TimeoutError:
         meta["degraded_reason"] = "timeout"
         meta["latency_ms"] = round((time.monotonic() - t0) * 1000)
@@ -303,6 +306,8 @@ def augment_with_web(
         meta["latency_ms"] = round((time.monotonic() - t0) * 1000)
         _log(meta, q)
         return sources, meta
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     hits = [normalize_evidence_date(h) for h in (hits or [])[:limit]]
     meta["latency_ms"] = round((time.monotonic() - t0) * 1000)

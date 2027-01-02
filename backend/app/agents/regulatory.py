@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db.models_regulatory import SubstanceClassificationRow, SubstanceRow
@@ -50,14 +50,16 @@ def _substance_filter(query: str):
     norm = cas_mod.normalize(q)
     if norm:
         return SubstanceRow.cas_no == norm
-    like = f"%{q}%"
-    return or_(SubstanceRow.name_zh.like(like), SubstanceRow.name_en.ilike(like))
+    # Escape LIKE wildcards: a query of "%" / "_" is literal text, not a
+    # pattern that matches the whole library (审核批1#21).
+    escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{escaped}%"
+    return or_(SubstanceRow.name_zh.like(like, escape="\\"),
+               SubstanceRow.name_en.ilike(like, escape="\\"))
 
 
 def count_substances(session: Session, query: str) -> int:
     """Total matches for the lookup filter, without the row payload."""
-    from sqlalchemy import func
-
     cond = _substance_filter(query)
     if cond is None:
         return 0
@@ -77,6 +79,10 @@ def lookup_substance(session: Session, query: str, limit: int = 10) -> list[dict
                 .order_by(SubstanceRow.hazardous_catalog_no.is_(None), SubstanceRow.name_zh)
                 .limit(limit))
     subs = session.execute(stmt).scalars().all()
+    return _substance_dicts(session, subs)
+
+
+def _substance_dicts(session: Session, subs: list[SubstanceRow]) -> list[dict[str, Any]]:
     if not subs:
         return []
     ids = [s.id for s in subs]
@@ -91,9 +97,75 @@ def lookup_substance(session: Session, query: str, limit: int = 10) -> list[dict
              "classifications": _classification_dicts(by_sub.get(s.id, []))} for s in subs]
 
 
-def _worst_severity(hazards: list[dict[str, Any]]) -> int | None:
-    sev = [severity(h.get("category") or "") for h in hazards]
-    return min(sev) if sev else None
+def _norm_name(name: str) -> str:
+    return " ".join((name or "").split()).casefold()
+
+
+def _exact_candidate(session: Session, name: str,
+                     cas_no: str | None) -> tuple[dict[str, Any] | None, str]:
+    """Verify a substitution candidate's identity by exact CAS or exact name.
+
+    Returns ``(row, "exact")`` only for an unambiguous exact match. A fuzzy
+    substring hit is reported as ``fuzzy_only`` and never used as evidence —
+    it may be a different substance entirely (审核批1#21). Duplicate exact
+    names are ``ambiguous``: picking one row would be arbitrary endorsement.
+    """
+    cas = cas_mod.normalize(cas_no) if cas_no else cas_mod.normalize((name or "").strip())
+    if cas_no and not cas:
+        return None, "not_found"  # supplied CAS is not a valid CAS RN: unverifiable
+    if cas:
+        subs = session.execute(
+            select(SubstanceRow).where(SubstanceRow.cas_no == cas)).scalars().all()
+        if len(subs) == 1:
+            return _substance_dicts(session, subs)[0], "exact"
+        return None, "ambiguous" if subs else "not_found"
+    norm = _norm_name(name)
+    if not norm:
+        return None, "not_found"
+    subs = session.execute(select(SubstanceRow).where(or_(
+        func.lower(SubstanceRow.name_zh) == norm,
+        func.lower(SubstanceRow.name_en) == norm))).scalars().all()
+    # Re-check in Python: DB lower() and casefold() disagree on some Unicode,
+    # and only a true exact (modulo case/whitespace) name may endorse.
+    subs = [s for s in subs if norm in (_norm_name(s.name_zh), _norm_name(s.name_en))]
+    if len(subs) == 1:
+        return _substance_dicts(session, subs)[0], "exact"
+    if len(subs) > 1:
+        return None, "ambiguous"
+    return None, "fuzzy_only" if lookup_substance(session, name, limit=1) else "not_found"
+
+
+def _substitution_verdict(target_hazards: list[dict[str, Any]],
+                          row: dict[str, Any]) -> tuple[str, str]:
+    """Judge an exactly-matched candidate against the target's hazards.
+
+    ``lower`` requires evidence: classification records exist, no new hazard
+    class is introduced (category numbers are not comparable across classes),
+    every candidate class is strictly less severe than the target's same
+    class, and no high-toxicity flag / minimum-category floor undermines the
+    comparison. No classification record means ``unknown`` — an empty record
+    is as likely a data gap as an assessed non-classification, so it never
+    supports a "safer" claim (审核批1#21).
+    """
+    if row.get("highly_toxic"):
+        return "comparable", "候选物带剧毒标记，不判定为危害更低，不建议替换。"
+    cand_hazards = row["classifications"]
+    if not cand_hazards:
+        return "unknown", "物质库中无该候选物的分类记录，无法判定其危害（空记录可能是数据缺口），不宣称更安全，替换前需法规专员评估。"
+    target_by_class: dict[str, int] = {}
+    for h in target_hazards:
+        hc = h.get("hazard_class") or ""
+        target_by_class[hc] = min(target_by_class.get(hc, 99), severity(h.get("category") or ""))
+    new_classes = sorted({h.get("hazard_class") or "" for h in cand_hazards} - set(target_by_class))
+    if new_classes:
+        return "comparable", (f"候选物引入目标组分没有的新增危害类（{'、'.join(new_classes)}），"
+                              "跨危害类的类别数字不可比，不判定为危害更低。")
+    for h in cand_hazards:
+        if severity(h.get("category") or "") <= target_by_class[h.get("hazard_class") or ""]:
+            return "comparable", "候选物在某一危害类上的分类不低于目标组分，不建议替换。"
+    if any(h.get("is_minimum") for h in cand_hazards):
+        return "unknown", "候选物的分类为最低分类（实际类别可能更严重），无法判定危害更低，替换前需法规专员评估。"
+    return "lower", "精确匹配物质的分类在目标组分已有危害类上均严格更低，且无新增危害类。"
 
 
 def explain_classification(session: Session, components: list[dict[str, Any]],
@@ -130,9 +202,11 @@ def suggest_substitutions(session: Session, components: list[dict[str, Any]],
 
     Candidates come from the chemist-rules table only (``allow_llm=False``:
     deterministic, no external call). Each candidate is verified against the
-    substance database: a candidate counts as ``lower`` only when its worst
-    classification is strictly less severe than the target's (or it is
-    assessed and not classified). Candidates absent from the database are
+    substance database by exact CAS / exact name only (fuzzy substring hits
+    never endorse), and counts as ``lower`` only with classification records
+    that are strictly less severe in every shared hazard class and introduce
+    no new hazard class. Candidates absent from the database, matched only
+    fuzzily, ambiguously named, or without classification records are
     reported as ``unknown`` — never claimed safer without evidence.
     """
     from ..services.llm_alternatives import fetch_llm_alternatives
@@ -164,20 +238,17 @@ def suggest_substitutions(session: Session, components: list[dict[str, Any]],
         alternatives = []
         for cand in cands:
             name = cand.get("name") or ""
-            found = lookup_substance(session, name, limit=1)
-            row = found[0] if found else None
+            row, match = _exact_candidate(session, name, cand.get("cas_no") or cand.get("cas"))
             if row is None:
-                verdict, note = "unknown", "该候选物不在物质库中，未验证其危害，替换前需法规专员评估。"
+                verdict = "unknown"
+                note = {
+                    "fuzzy_only": "物质库中仅有名称模糊相近的物质，未精确匹配到该候选物，不以其他物质的分类背书，替换前需法规专员评估。",
+                    "ambiguous": "物质库中有多个同名物质，无法确定候选物身份，不任选其一背书，替换前需法规专员评估。",
+                }.get(match, "该候选物不在物质库中，未验证其危害，替换前需法规专员评估。")
                 cand_hazards: list[dict[str, Any]] = []
             else:
                 cand_hazards = row["classifications"]
-                cand_worst = _worst_severity(cand_hazards)
-                if cand_worst is None:
-                    verdict, note = "lower", "物质库中已评估且未分类，危害低于目标组分。"
-                elif cand_worst > t["worst"]:
-                    verdict, note = "lower", "最严重分类类别低于目标组分。"
-                else:
-                    verdict, note = "comparable", "最严重分类类别不低于目标组分，不建议替换。"
+                verdict, note = _substitution_verdict(target_hazards, row)
             alternatives.append({"name": name, "cas_no": row["cas_no"] if row else None,
                                  "verdict": verdict, "note": note,
                                  "classifications": cand_hazards,
@@ -258,7 +329,7 @@ def ask(session: Session, *, question: str, intent: str = "auto",
             parts = []
             for r in rows:
                 cls = r["classifications"]
-                desc = ("未分类" if not cls else "、".join(
+                desc = ("无分类记录（无法判定是否未分类）" if not cls else "、".join(
                     f"{c['hazard_class']} {c['category']}（{c['h_code'] or ''}，来源：{c['source']}）" for c in cls))
                 parts.append(f"{r['name_zh'] or r['name_en']}（CAS {r['cas_no'] or '无'}）：{desc}")
             answer = "；".join(parts)

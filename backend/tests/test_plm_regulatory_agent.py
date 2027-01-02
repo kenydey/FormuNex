@@ -91,6 +91,76 @@ def test_ask_substitute_suggests_only_verified_lower(api):
         assert alt["note"]
 
 
+def test_substitute_verdicts_require_exact_match_and_records(api, monkeypatch):
+    """审核批1#21：空分类不判 lower、模糊命中不背书、新增危害类参与判定。"""
+    from app.agents import regulatory as reg
+    from app.db.database import default_session_factory
+    from app.db.models_regulatory import SubstanceClassificationRow, SubstanceRow
+
+    def seed(session, cas, zh, en, classes=(), **kw):
+        s = SubstanceRow(id=str(uuid.uuid4()), cas_no=cas, name_zh=zh, name_en=en,
+                         aliases=[], **kw)
+        session.add(s)
+        session.flush()
+        for hc, cat, h in classes:
+            session.add(SubstanceClassificationRow(
+                id=str(uuid.uuid4()), substance_id=s.id, hazard_class=hc,
+                category=cat, h_code=h, source="cn_catalog"))
+        return s
+
+    with default_session_factory()() as session:
+        seed(session, "100-00-1", "候选甲", "cand-a")  # 精确命中但无分类记录
+        seed(session, "100-00-2", "候选甲乙", "cand-ab",
+             [("carcinogenicity", "2", "H351")])  # 仅供模糊子串命中
+        seed(session, "100-00-3", "候选丙", "cand-c",
+             [("flammable_liquid", "4", "H227")])  # 新增危害类（类别数字更低）
+        seed(session, "100-00-4", "候选丁", "cand-d",
+             [("carcinogenicity", "2", "H351")])  # 同类严格更低、无新增类
+        seed(session, "100-00-5", "候选戊", "cand-e",
+             [("carcinogenicity", "2", "H351")], highly_toxic=True)
+        seed(session, "100-00-6", "候选己", "cand-f",
+             [("carcinogenicity", "2", "H351")])
+        seed(session, "100-00-7", "候选己", "cand-f2",
+             [("carcinogenicity", "2", "H351")])  # 精确名重名歧义
+        session.commit()
+
+    cands = [{"name": n, "rationale": "", "source": "chemist_rules"}
+             for n in ("候选甲", "候选", "候选丙", "候选丁", "候选戊", "候选己")]
+    cands.append({"name": "别名候选", "cas_no": "7732-18-5",
+                  "rationale": "", "source": "chemist_rules"})  # CAS 精确→水（无分类）
+    monkeypatch.setattr(
+        "app.services.llm_alternatives.fetch_llm_alternatives",
+        lambda **kw: {"llm": cands})
+
+    with default_session_factory()() as session:
+        out = reg.suggest_substitutions(session, [
+            {"name": "甲醛", "cas": "50-00-0", "pct": 5, "role": "preservative"},
+            {"name": "水", "cas": "7732-18-5", "pct": 95}])
+        # LIKE 通配符须转义：查 "%" 不能命中全库。
+        assert reg.lookup_substance(session, "%") == []
+
+    alts = {a["name"]: a for a in out["suggestions"][0]["alternatives"]}
+    # 无分类记录：unknown，绝不宣称更安全。
+    assert alts["候选甲"]["verdict"] == "unknown"
+    assert "无法判定" in alts["候选甲"]["note"]
+    # 模糊子串命中（候选⊂候选甲乙）：不背书、不带出对方 CAS/分类。
+    assert alts["候选"]["verdict"] == "unknown"
+    assert alts["候选"]["cas_no"] is None and alts["候选"]["classifications"] == []
+    # 新增危害类：类别数字再低也不判 lower。
+    assert alts["候选丙"]["verdict"] == "comparable"
+    assert "新增危害类" in alts["候选丙"]["note"]
+    # 同危害类严格更低且无新增类：lower 仍成立。
+    assert alts["候选丁"]["verdict"] == "lower"
+    # 高毒标记参与判定。
+    assert alts["候选戊"]["verdict"] == "comparable"
+    # 精确名重名歧义：unknown，不任选一行背书。
+    assert alts["候选己"]["verdict"] == "unknown"
+    assert alts["候选己"]["cas_no"] is None
+    # CAS 精确命中但无分类记录：unknown。
+    assert alts["别名候选"]["verdict"] == "unknown"
+    assert alts["别名候选"]["cas_no"] == "7732-18-5"
+
+
 def test_ask_standard_without_regulatory_kb(api):
     body = api.post("/api/plm/regulatory/ask", json={"question": "GB 30000.7 对易燃液体怎么分类？"}).json()
     assert body["intent"] == "standard"
