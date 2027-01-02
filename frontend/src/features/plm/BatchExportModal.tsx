@@ -2,7 +2,7 @@ import { Alert, App, Button, Checkbox, Form, Input, Modal, Select, Space } from 
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { call } from "@/api/client";
+import { call, download } from "@/api/client";
 import { useSession } from "@/app/session";
 import { errorText } from "@/shared/feedback";
 import type { Product } from "./types";
@@ -17,6 +17,24 @@ export function BatchExportModal({ open, onClose }: { open: boolean; onClose: ()
   const { can } = useSession();
   const [form] = Form.useForm();
   const [result, setResult] = useState<BatchResult | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  // Audit P-01: the download endpoint is a sensitive read
+  // (plm.document.read) behind Bearer auth — a bare href sends no token
+  // and logged-in users got a 401 JSON instead of the ZIP. Go through
+  // download() (authFetch + blob), like ExcelImportModal's template.
+  // Filename matches the backend Content-Disposition.
+  const downloadZip = async () => {
+    if (!result) return;
+    setDownloading(true);
+    try {
+      await download(`/api/plm/documents/batch-export/${result.id}/download`,
+        `batch-export-${result.id.slice(0, 8)}.zip`);
+    } catch (e) {
+      message.error(errorText(e));
+    } finally {
+      setDownloading(false);
+    }
+  };
   const products = useQuery({ queryKey: ["plm", "products"], enabled: open,
     queryFn: () => call<Product[]>("GET", "/api/plm/products?limit=1000") });
   const run = useMutation({
@@ -28,7 +46,7 @@ export function BatchExportModal({ open, onClose }: { open: boolean; onClose: ()
   });
   return (
     <Modal open={open} width={640} title={t("plm.batch_export_docs", "批量导出文档")} onCancel={() => { onClose(); setResult(null); }}
-      footer={result ? [<Button key="dl" type="primary" href={`/api/plm/documents/batch-export/${result.id}/download`}>{t("common.download", "下载 ZIP")}</Button>,
+      footer={result ? [<Button key="dl" type="primary" loading={downloading} onClick={() => void downloadZip()}>{t("common.download", "下载 ZIP")}</Button>,
         <Button key="close" onClick={() => { onClose(); setResult(null); }}>{t("common.close", "关闭")}</Button>]
         : [<Button key="cancel" onClick={onClose}>{t("common.cancel", "取消")}</Button>,
           <Button key="ok" type="primary" disabled={!can("plm.document.write")} loading={run.isPending} onClick={async () => run.mutate(await form.validateFields())}>{t("plm.export", "导出")}</Button>]}
