@@ -511,3 +511,16 @@ def test_call_tool_write_never_retried(fake_session):
     assert out["ok"] is False
     assert state["calls"] == 1  # no replay of a possibly-executed write
     assert sleeps == []
+
+
+def test_stdio_child_env_is_allowlisted_not_inherited(monkeypatch):
+    # Audit 08 P1-1: third-party stdio servers must not inherit the app's
+    # secrets; only runtime basics + explicitly configured env pass through.
+    monkeypatch.setenv("FORMUNEX_DEEPSEEK_API_KEY", "sk-secret")
+    monkeypatch.setenv("FORMUNEX_JWT_SECRET", "jwt-secret")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    env = mcp_client._child_env({"MY_SERVER_TOKEN": "configured", "PATH": "/opt/bin"})
+    assert "FORMUNEX_DEEPSEEK_API_KEY" not in env
+    assert "FORMUNEX_JWT_SECRET" not in env
+    assert env["MY_SERVER_TOKEN"] == "configured"  # explicit config passes
+    assert env["PATH"] == "/opt/bin"  # explicit config overrides allowlist
