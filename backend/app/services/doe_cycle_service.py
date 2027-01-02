@@ -77,14 +77,27 @@ def load_prior_measurements(requirement: Requirement) -> list[ExperimentRecord]:
     push measured rows into the registry; the next cycle consumes them here.
     Fail-open: registry errors degrade to an empty list (cold start).
     """
+    # Audit N-01: ``records_for(project_id="")`` returns every project's
+    # records, so a project-less requirement used to seed its cycle (and
+    # persist NULL-project experiments) from other projects' measurements.
+    # No project = cold start, never an all-projects read.
+    project_id = (requirement.project_id or "").strip()
+    if not project_id:
+        logger.info("DOE cycle without project_id: cold start (no prior measurements)")
+        return []
     try:
+        from .active_learning import project_scoped_records
         from .training import registry
 
-        records = registry.records_for(
-            requirement.domain, project_id=requirement.project_id or "", measured_only=True
+        records = project_scoped_records(
+            list(registry.records_for(
+                requirement.domain, project_id=project_id, measured_only=True
+            )),
+            requirement.domain,
+            project_id,
         )
         logger.info("Loaded %d prior measurements for DOE cycle", len(records))
-        return list(records)
+        return records
     except Exception as e:  # pragma: no cover - defense in depth
         logger.warning("Failed to load prior measurements, cold start: %s", e)
         return []

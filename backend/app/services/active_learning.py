@@ -124,10 +124,44 @@ def _ei_acquisition(
         return float(max(0.0, mean - y_best) + kappa * std)
 
 
-def _known_failures(domain) -> list:
-    """Out-of-spec experiments for this domain. Empty when nothing has limits."""
+def project_scoped_records(
+    records: list[ExperimentRecord],
+    domain: ProductDomain,
+    project_id: str,
+) -> list[ExperimentRecord]:
+    """Audit N-01: keep only this project's records (plus unscoped/domain rows).
+
+    Mirrors ``training.records_for`` scoping (``""`` and the domain pseudo-id
+    are global rows, not another project's), applied as defence-in-depth to
+    caller-supplied records too — a caller that loaded the whole domain
+    (e.g. auto_loop) must not seed this project's EI/BayBE selection with
+    another project's measurements. With no project, only global rows pass:
+    a project-less run is a cold start, never an all-projects read.
+    """
+    allowed = {"", domain.value}
+    pid = (project_id or "").strip()
+    if pid:
+        allowed.add(pid)
+    return [
+        rec for rec in records or []
+        if (getattr(rec, "project_id", "") or "").strip() in allowed
+    ]
+
+
+def _known_failures(domain, project_id: str | None = None) -> list:
+    """Out-of-spec experiments for this domain. Empty when nothing has limits.
+
+    ``project_id=None`` keeps the legacy domain-wide lookup for direct
+    callers of ``suggest_next_experiments``; the active-learning path always
+    passes the requirement's project (``""`` = no project = no failures,
+    fail-closed rather than another project's negative evidence).
+    """
+    if project_id is not None and not project_id.strip():
+        return []
     try:
-        return failure_memory.failed_records(domain)
+        if project_id is None:
+            return failure_memory.failed_records(domain)
+        return failure_memory.failed_records(domain, project_id.strip())
     except Exception as exc:
         logger.debug("active learning: failure memory unavailable (%s)", exc)
         return []
@@ -139,6 +173,7 @@ def suggest_next_experiments(
     n_suggest: int = 4,
     objective_metric: str | None = None,
     direction: str = "maximize",
+    project_id: str | None = None,
 ) -> list[DOERun]:
     """Return the n_suggest most informative un-run DOE experiments.
 
@@ -174,7 +209,13 @@ def suggest_next_experiments(
     # cannot see them — a low value and a failed acceptance test look the same
     # to it — so without this the loop keeps proposing neighbours of a
     # composition already known not to work.
-    failures = _known_failures(plan.domain)
+    # Audit N-01: scope failure memory to the requirement's project when the
+    # caller supplies one (None = legacy direct-caller behaviour).
+    failures = (
+        _known_failures(plan.domain)
+        if project_id is None
+        else _known_failures(plan.domain, project_id)
+    )
 
     scored: list[tuple[float, DOERun]] = []
     for run in plan.runs:
@@ -226,6 +267,7 @@ def _legacy_active_learning_doe(
             n_suggest=n_suggest,
             objective_metric=_primary.metric,
             direction=_primary.direction or "maximize",
+            project_id=(req.project_id or "").strip(),
         )
     }
     plan.runs = [
@@ -290,11 +332,20 @@ def active_learning_doe(
 ) -> ActiveDoeResult:
     """Generate a DOE plan and annotate the most informative runs."""
     eng = (engine or "auto").lower()
-    existing = existing or []
-    if not existing:
+    # Audit N-01: the registry fallback used to load the whole domain when
+    # ``existing`` was empty (the API default), seeding EI/BayBE with other
+    # projects' measurements. Scope both caller-supplied and fallback
+    # records to the requirement's project; no project = cold start.
+    project_id = (req.project_id or "").strip()
+    existing = project_scoped_records(list(existing or []), req.domain, project_id)
+    if not existing and project_id:
         from ..services.training import registry
 
-        existing = list(registry.records_for(req.domain))
+        existing = project_scoped_records(
+            list(registry.records_for(req.domain, project_id=project_id)),
+            req.domain,
+            project_id,
+        )
 
     if eng in ("baybe", "auto"):
         from ..services.engines.baybe_engine import BaybeCampaignEngine
