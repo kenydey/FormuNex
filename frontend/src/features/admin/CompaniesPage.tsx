@@ -1,15 +1,33 @@
 import { PageContainer, ProTable, type ProColumns } from "@ant-design/pro-components";
 import { App, Button, Checkbox, Divider, Form, Input, InputNumber, Modal, Space, Tag, Upload } from "antd";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { call } from "@/api/client";
+import { call, fetchBlobUrl } from "@/api/client";
 import { useSession } from "@/app/session";
 import { Forbidden, errorText } from "@/shared/feedback";
 import ExcelImportModal from "@/features/plm/ExcelImportModal";
 
 interface Company { id: string; name: string; name_en: string; address: string; phone: string; email: string; emergency_phone: string; unified_credit_code: string; has_logo: boolean; is_default: boolean; applicable_regulations: string[]; coding_rules: { categories: { name_zh: string; name_en: string; identifier: string }[]; code_digits: number | null }; updated_at: string }
 interface Regulation { code: string; name: string; name_en: string; standard: string }
+
+/** Company logo via authenticated fetch: a bare <img src="/api/…">
+ * sends no Bearer token and 401s when API auth is enabled (same class
+ * as audit P-01). Renders "—" until loaded / on failure. */
+function CompanyLogo({ companyId }: { companyId: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    let objectUrl: string | null = null;
+    fetchBlobUrl(`/api/plm/companies/${encodeURIComponent(companyId)}/logo`)
+      .then((u) => { objectUrl = u; if (alive) setUrl(u); else URL.revokeObjectURL(u); })
+      .catch(() => { if (alive) setUrl(null); });
+    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [companyId]);
+  return url
+    ? <img src={url} alt="logo" style={{ height: 28, maxWidth: 120, objectFit: "contain" }} />
+    : <>—</>;
+}
 
 /** 公司配置（整合方案 §5）：SDS 第 1 节 / TDS / 标签的供应商信息来源，需 admin.companies。 */
 export default function CompaniesPage() {
@@ -58,7 +76,7 @@ export default function CompaniesPage() {
     { title: t("admin.emergency", "24h 应急电话"), dataIndex: "emergency_phone" },
     { title: t("admin.credit_code", "统一社会信用代码"), dataIndex: "unified_credit_code" },
     { title: "Logo", dataIndex: "has_logo", render: (_d, r) => r.has_logo
-      ? <img src={`/api/plm/companies/${encodeURIComponent(r.id)}/logo`} alt="logo" style={{ height: 28, maxWidth: 120, objectFit: "contain" }} /> : "—" },
+      ? <CompanyLogo key={`${r.id}-${r.updated_at}`} companyId={r.id} /> : "—" },
     { title: t("common.status", "状态"), dataIndex: "is_default", render: (_d, r) => r.is_default ? <Tag color="green">{t("common.default", "默认")}</Tag> : "—" },
     { title: t("admin.regulations", "适用法规"), dataIndex: "applicable_regulations", render: (_d, r) => (r.applicable_regulations ?? []).length
       ? <span>{(r.applicable_regulations ?? []).map((code) => <Tag key={code}>{regName(code)}</Tag>)}</span> : "—" },
