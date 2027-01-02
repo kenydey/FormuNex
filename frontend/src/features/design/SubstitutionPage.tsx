@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import { ApiError, call } from "@/api/client";
 import { useSession } from "@/app/session";
 import { errorText } from "@/shared/feedback";
+import { safeUrl } from "@/shared/safeUrl";
 import { HandoffBanner, ingredientInQuestion, useHandoffQuestion } from "@/shared/handoff";
 import { FormulationPicker } from "./FormulationPicker";
 import { deltaDisplay, notFoundCandidates, supplyBadges, surechemblRef } from "./logic";
@@ -276,8 +277,8 @@ export default function SubstitutionPage() {
                   {inCatalogCell(r)}</Space> },
                 { title: t("design.sub.similarity", "相似度"), align: "right", render: (_v, r) => `${(Number(r.similarity) * 100).toFixed(0)}%` },
                 { title: t("design.sub.patents", "专利证据"), render: (_v, r) => (r.patents ?? []).length === 0 ? "—" : (
-                  <Space direction="vertical" size={0}>{(r.patents ?? []).slice(0, 2).map((p) => (p.url
-                    ? <Typography.Link key={p.doc_id} href={p.url} target="_blank" rel="noreferrer" ellipsis style={{ maxWidth: 260 }}>{p.doc_id}{p.title ? ` · ${p.title}` : ""}</Typography.Link>
+                  <Space direction="vertical" size={0}>{(r.patents ?? []).slice(0, 2).map((p) => (safeUrl(p.url)
+                    ? <Typography.Link key={p.doc_id} href={safeUrl(p.url)!} target="_blank" rel="noreferrer" ellipsis style={{ maxWidth: 260 }}>{p.doc_id}{p.title ? ` · ${p.title}` : ""}</Typography.Link>
                     : <span key={p.doc_id}>{p.doc_id}</span>))}</Space>) },
                 promoteCol<SurechemblCandidate>((r) => ({ key: `surechembl:${r.chemical_id || r.smiles || r.name}`, name: r.name, smiles: r.smiles, role: r.role_hint,
                   source: "surechembl", source_ref: surechemblRef(r) })),

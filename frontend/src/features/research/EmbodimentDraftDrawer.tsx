@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { call } from "@/api/client";
 import { useSession } from "@/app/session";
 import { ErrorAlert, errorText } from "@/shared/feedback";
+import { safeUrl } from "@/shared/safeUrl";
 import { confirmPath, draftForEmbodiment } from "./lib";
 import type { DraftConfirmResult, EmbodimentDraft, FormulationIngredient } from "./types";
 
@@ -78,8 +79,10 @@ export function EmbodimentDraftDrawer({ draft, onClose, onConfirmed }: {
         { key: "amount", label: "amount_source", children: <Tag>{amountSource}</Tag> },
         { key: "links", label: t("research.emb.links", "原文"), span: 2, children: (
           <Space>
-            {draft.url && <a href={draft.url} target="_blank" rel="noreferrer noopener">Source</a>}
-            {draft.url_alt && <a href={draft.url_alt} target="_blank" rel="noreferrer noopener">SureChEMBL</a>}
+            {draft.url && (safeUrl(draft.url)
+              ? <a href={safeUrl(draft.url)!} target="_blank" rel="noreferrer noopener">Source</a> : <span>Source</span>)}
+            {draft.url_alt && (safeUrl(draft.url_alt)
+              ? <a href={safeUrl(draft.url_alt)!} target="_blank" rel="noreferrer noopener">SureChEMBL</a> : <span>SureChEMBL</span>)}
           </Space>
         ) },
       ]} />

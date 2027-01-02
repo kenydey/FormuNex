@@ -150,6 +150,9 @@ describe("project sources", () => {
     expect(rows[0]).toMatchObject({ source_id: "s1", selected: true });
     expect(rows[1]).toMatchObject({ archived: true, kb_status: "archived" });
     expect(resolveOpenUrl(rows[0])).toBe("https://x/p.pdf");
+    expect(resolveOpenUrl({ url: "javascript:alert(1)" })).toBeNull();
+    expect(resolveOpenUrl({ url: "https://x/landing", evidence: { ...ev[0], oa_pdf_url: "data:text/html,x" } }))
+      .toBe("https://x/landing");
     expect(mergeSourceRows(ev, [], kb, "alpha").map((r) => r.row_key)).toEqual(["kb:s2"]);
     expect(toggleSelected(["a"], "a")).toEqual([]);
     expect(toggleSelected([], "a")).toEqual(["a"]);

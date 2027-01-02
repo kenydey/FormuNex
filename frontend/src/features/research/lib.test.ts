@@ -58,6 +58,10 @@ describe("research lib", () => {
     expect(citationTarget(ev("kb:abc#p2"))).toEqual({ internal: "/knowledge/sources/abc" });
     expect(citationTarget(ev("x", { url: "https://p.example/1", oa_pdf_url: "https://oa.example/1.pdf" }))).toEqual({ external: "https://oa.example/1.pdf" });
     expect(citationTarget(ev("x", { url: "javascript:alert(1)" }))).toBeNull();
+    // an unsafe OA URL must not shadow a safe landing page (F10-01)
+    expect(citationTarget(ev("x", { url: "https://p.example/1", oa_pdf_url: "javascript:alert(1)" })))
+      .toEqual({ external: "https://p.example/1" });
+    expect(citationTarget(ev("x", { url: "//evil.example/1" }))).toBeNull();
   });
 
   it("keeps the last finished chat turns as history", () => {

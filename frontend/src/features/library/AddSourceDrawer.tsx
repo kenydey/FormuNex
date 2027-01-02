@@ -10,6 +10,7 @@ import { useSession } from "@/app/session";
 import { awaitTask, cancelTask, type AsyncTaskAccepted, type TaskProgressEvent } from "@/api/stream";
 import { useUi } from "@/app/store";
 import { ErrorAlert, errorText } from "@/shared/feedback";
+import { safeUrl } from "@/shared/safeUrl";
 import { EmbodimentDraftDrawer } from "./EmbodimentDraftDrawer";
 import { UPLOAD_ACCEPT, UPLOAD_BATCH_MAX, canIngestFulltext, chunk, mergeEvidence, parseSearchStreamData, searchableTypes } from "./logic";
 import { SourceTypePicker, useSourceTypeLabel } from "./SourceTypePicker";
@@ -275,7 +276,7 @@ function WebSearchTab({ onDone }: { onDone: () => void }) {
           { title: t("library.search.title", "标题"), render: (_v, e) => (
             <Space direction="vertical" size={0}>
               <span>{e.is_seed_corpus && <Tag color="gold">{t("library.search.sample", "示例")}</Tag>}
-                {e.url ? <a href={e.url} target="_blank" rel="noreferrer">{e.title}</a> : e.title}</span>
+                {safeUrl(e.url) ? <a href={safeUrl(e.url)!} target="_blank" rel="noreferrer">{e.title}</a> : e.title}</span>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>{e.identifier}{e.assignee ? ` · ${e.assignee}` : ""}{e.pub_date ? ` · ${e.pub_date}` : ""}</Typography.Text>
             </Space>) },
           { title: t("library.search.source", "来源"), dataIndex: "source", width: 120, render: (v: string) => <Tag>{label(v)}</Tag> },
