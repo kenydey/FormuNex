@@ -38,7 +38,7 @@ def test_once_allow_consumed_on_first_grant(sf):
 
 
 def test_session_allow_ignored_without_session(sf):
-    mcp_approval.set_policy(SID, TOOL, "allow", "session", session_factory=sf)
+    mcp_approval.set_policy(SID, TOOL, "allow", "session", session_factory=sf, session_id="s1")
     v = mcp_approval.evaluate_call(SID, TOOL, session_factory=sf, now=1000.0)
     assert v["verdict"] == "deny" and v["reason"] == "approval_required"
     v2 = mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1100.0)
@@ -46,7 +46,7 @@ def test_session_allow_ignored_without_session(sf):
 
 
 def test_project_allow_ignored_without_project(sf):
-    mcp_approval.set_policy(SID, TOOL, "allow", "project", session_factory=sf)
+    mcp_approval.set_policy(SID, TOOL, "allow", "project", session_factory=sf, project_id="p1")
     v = mcp_approval.evaluate_call(SID, TOOL, session_factory=sf, now=1000.0)
     assert v["verdict"] == "deny" and v["reason"] == "approval_required"
     v2 = mcp_approval.evaluate_call(SID, TOOL, project_id="p1", session_factory=sf, now=1100.0)
@@ -183,3 +183,58 @@ def test_decide_writes_hash_chain_audit(sf):
         assert row.detail["decision"] == "allow" and row.detail["scope"] == "global"
         assert row.detail["tool_name"] == TOOL
         assert verify_chain(session).ok is True
+
+
+# ---------------------------------------------------------------------------
+# Audit 08 P1-2: allow binds to the approved subject (actor/session/project/
+# arguments), not to whoever calls next.
+# ---------------------------------------------------------------------------
+
+def test_session_allow_does_not_cover_other_session(sf):
+    v = mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1000.0)
+    r = mcp_approval.decide_approval(
+        v["request_id"], "allow", scope="session", session_factory=sf, now=1100.0,
+        actor=mcp_approval.Actor(user_id="u1", is_admin=True))
+    assert r["ok"] is True
+    assert mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1200.0)["verdict"] == "allow"
+    other = mcp_approval.evaluate_call(SID, TOOL, session_id="s2", session_factory=sf, now=1300.0)
+    assert other["verdict"] == "deny" and other["reason"] == "approval_required"
+    row = mcp_approval.list_policies(session_factory=sf)[0]
+    assert row["bound_session_id"] == "s1" and row["bound_actor_id"] == "u1"
+
+
+def test_project_allow_does_not_cover_other_project(sf):
+    v = mcp_approval.evaluate_call(SID, TOOL, project_id="p1", session_factory=sf, now=1000.0)
+    mcp_approval.decide_approval(v["request_id"], "allow", scope="project",
+                                 session_factory=sf, now=1100.0)
+    assert mcp_approval.evaluate_call(SID, TOOL, project_id="p1", session_factory=sf, now=1200.0)["verdict"] == "allow"
+    assert mcp_approval.evaluate_call(SID, TOOL, project_id="p2", session_factory=sf, now=1300.0)["verdict"] == "deny"
+
+
+def test_once_allow_bound_to_arguments_and_session(sf):
+    v = mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1000.0,
+                                   arguments={"path": "/tmp/a", "token": "one"})
+    mcp_approval.decide_approval(v["request_id"], "allow", scope="once",
+                                 session_factory=sf, now=1100.0)
+    # Different arguments (even only a redacted secret value) do not consume it.
+    swapped = mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1200.0,
+                                         arguments={"path": "/tmp/a", "token": "two"})
+    assert swapped["verdict"] == "deny"
+    # Same arguments from another session do not consume it either.
+    other = mcp_approval.evaluate_call(SID, TOOL, session_id="s2", session_factory=sf, now=1250.0,
+                                       arguments={"path": "/tmp/a", "token": "one"})
+    assert other["verdict"] == "deny"
+    # The exact approved call still grants, once.
+    assert mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1300.0,
+                                      arguments={"path": "/tmp/a", "token": "one"})["verdict"] == "allow"
+    assert mcp_approval.evaluate_call(SID, TOOL, session_id="s1", session_factory=sf, now=1400.0,
+                                      arguments={"path": "/tmp/a", "token": "one"})["verdict"] == "deny"
+
+
+def test_legacy_unbound_allow_fails_closed(sf):
+    # Pre-0098 rows carry NULL binding: they must re-ask, not grant anyone.
+    mcp_approval.set_policy(SID, TOOL, "allow", "session", session_factory=sf)
+    mcp_approval.set_policy(SID, TOOL, "allow", "project", session_factory=sf)
+    v = mcp_approval.evaluate_call(SID, TOOL, session_id="s1", project_id="p1",
+                                   session_factory=sf, now=1000.0)
+    assert v["verdict"] == "deny" and v["reason"] == "approval_required"

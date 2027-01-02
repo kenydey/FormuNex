@@ -146,6 +146,7 @@ def make_engine(db_url: str) -> Engine:
     _ensure_doe_cycle_pause_table(engine)
     _ensure_parse_shards_columns(engine)
     _ensure_mcp_policy_expiry_column(engine)
+    _ensure_mcp_approval_binding_columns(engine)
     return engine
 
 
@@ -590,6 +591,38 @@ def _ensure_mcp_policy_expiry_column(engine: Engine) -> None:
     except Exception as exc:  # a concurrent starter may have added it first
         if not _is_duplicate_column(exc):
             raise
+
+
+def _ensure_mcp_approval_binding_columns(engine: Engine) -> None:
+    """Audit 08 P1-2 (alembic 0098): subject-binding columns on the MCP
+    policy/request tables. Nullable, no backfill — a legacy unbound
+    session/project allow fails closed at evaluation."""
+    from sqlalchemy import inspect, text
+
+    wanted = {
+        "mcp_tool_policies": (
+            ("bound_session_id", "VARCHAR(128)"),
+            ("bound_project_id", "VARCHAR(64)"),
+            ("bound_actor_id", "VARCHAR(128)"),
+            ("arguments_digest", "VARCHAR(64)"),
+        ),
+        "mcp_approval_requests": (("arguments_digest", "VARCHAR(64)"),),
+    }
+    inspector = inspect(engine)
+    tables = inspector.get_table_names()
+    for table, columns in wanted.items():
+        if table not in tables:
+            continue
+        existing = {c["name"] for c in inspector.get_columns(table)}
+        for name, ddl in columns:
+            if name in existing:
+                continue
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN {name} {ddl}'))
+            except Exception as exc:  # a concurrent starter may have added it first
+                if not _is_duplicate_column(exc):
+                    raise
 
 
 def _ensure_outbox_task_id_column(engine: Engine) -> None:
