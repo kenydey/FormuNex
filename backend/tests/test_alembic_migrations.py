@@ -265,8 +265,8 @@ def test_migrations_idempotent_on_fresh_db(
     assert "experiment_records" not in _table_names(tmp_db_url)
 
 
-def test_revision_chain_head_is_0097(tmp_db_url: str) -> None:
-    """The revision chain is linear with a single head (``0097``, moved from 0096 by review-20261126 wave 3 D6-9)."""
+def test_revision_chain_head_is_0098(tmp_db_url: str) -> None:
+    """The revision chain is linear with a single head (``0098``, moved from 0097 by audit batch2 MCP approval binding)."""
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -275,7 +275,7 @@ def test_revision_chain_head_is_0097(tmp_db_url: str) -> None:
 
     heads = script.get_heads()
     assert len(heads) == 1, f"expected a single head, got {heads}"
-    assert heads[0] == "0097"
+    assert heads[0] == "0098"
 
 
 def test_0090_allow_ttl_column_up_down(tmp_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:

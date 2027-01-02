@@ -41,6 +41,7 @@ _INFRA_ENV_KEYS = frozenset({
     "FORMUNEX_TASK_PROGRESS_DIR",
     "FORMUNEX_TABLES_DIR",
     "FORMUNEX_BACKEND_BIND",  # docker-compose.yml only: which host address the API port is published on
+    "FORMUNEX_FRONTEND_BIND",  # docker-compose.yml only: which host address the frontend port is published on
     "FORMUNEX_IMAGE",  # deploy/desktop compose: backend image the desktop stack runs (written by the Tauri shell)
     "FORMUNEX_VERSION",  # deploy/desktop compose: its tag
     "FORMUNEX_API_PORT",  # deploy/desktop compose: loopback port the API is published on
