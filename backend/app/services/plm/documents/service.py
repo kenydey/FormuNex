@@ -548,8 +548,10 @@ def build_content(session: Session, rev: ProductRevisionRow, doc_type: str, lang
             raise DocumentError("COA 需要出厂规格（coa.specs、修订版 spec_snapshot.release_specs 或 TS 出厂检验指标）")
         qc = session.execute(select(BatchQcResultRow).where(BatchQcResultRow.batch_id == batch.id)).scalars().all()
         n = _next_version(session, rev.id, "coa", lang, batch.id)
+        # PLM-01: carry the QC unit into judgement — dropping it compared
+        # bare numbers across units (e.g. kg/m³ read as g/L).
         _qc_items = [ResultItem(metric=r.metric, value=r.value, value_text=r.value_text or None,
-                                conforms=None, measurement_id=r.measurement_id) for r in qc]
+                                conforms=None, measurement_id=r.measurement_id, unit=r.unit or "") for r in qc]
         _qual_items = [ResultItem(**r) for r in coa.get("qualitative_results") or []]
         _coa_items, _coa_dups = _coa_results_with_qc_priority(_qc_items, _qual_items)
         content = build_coa(CoaContext(
