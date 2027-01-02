@@ -120,9 +120,26 @@ def _parse_declared_mass(raw: object) -> float | None:
     return float(m.group()) if m else None
 
 
-def _apply_lookup_hit(updates: dict, hit: dict, *, need_cas: bool, need_zh: bool, need_smiles: bool, need_formula: bool, need_mm: bool) -> None:
+def _apply_lookup_hit(
+    updates: dict,
+    hit: dict,
+    *,
+    need_cas: bool,
+    need_zh: bool,
+    need_smiles: bool,
+    need_formula: bool,
+    need_mm: bool,
+    display_name: str = "",
+    warnings: list[str] | None = None,
+) -> None:
     if need_cas and hit.get("cas"):
-        updates["cas_no"] = hit["cas"]
+        # Audit D-04: a lookup hit's CAS was adopted unchecked; only the
+        # web-search path verified the checksum (C18 discipline).
+        cas = str(hit["cas"]).strip()
+        if _cas_checksum_ok(cas):
+            updates["cas_no"] = cas
+        elif warnings is not None:
+            warnings.append(f"{display_name}: 检索 CAS {cas!r} 校验失败，已忽略")
     if need_zh and hit.get("zh_name"):
         updates["zh_name"] = hit["zh_name"]
     if need_smiles and hit.get("smiles"):
@@ -150,6 +167,7 @@ def _resolve_fields(
     role: str | None = None,
     component_type: str | None = None,
     network: bool = True,
+    empty_cas: str | None = None,
 ) -> tuple[dict, list[str]]:
     """Unified ingredient/component enrich — catalog → lookup → chemtools."""
     warnings: list[str] = []
@@ -185,7 +203,11 @@ def _resolve_fields(
     if merged_cas and not _cas_checksum_ok(merged_cas):
         warnings.append(f"{display_name}: CAS {merged_cas!r} 校验失败，已忽略")
         merged_cas = ""
-        updates.pop("cas_no", None)
+        # Audit D-04: popping the update left the caller's original invalid
+        # CAS in place via model_copy — "已忽略" was a lie. Write the clear
+        # explicitly (None for Ingredient, "" for Component); a later
+        # lookup/chemtools hit may still refill a valid CAS.
+        updates["cas_no"] = empty_cas
 
     merged_zh = updates.get("zh_name") or effective_zh
     merged_smiles = updates.get("smiles") or effective_smiles
@@ -210,6 +232,8 @@ def _resolve_fields(
             need_smiles=need_smiles,
             need_formula=need_formula,
             need_mm=need_mm,
+            display_name=display_name,
+            warnings=warnings,
         )
 
     # 反查必须建立在 CAS 校验和通过之上（C18：未通过校验和的 CAS 绝不用于
@@ -220,6 +244,11 @@ def _resolve_fields(
 
         by_cas = lookup_chemical(merged_cas)
         resolved_cas = str(by_cas.get("cas") or "").strip()
+        if resolved_cas and not _cas_checksum_ok(resolved_cas):
+            warnings.append(
+                f"{display_name}: 反查 CAS {resolved_cas!r} 校验失败，已忽略，保留 {merged_cas}"
+            )
+            resolved_cas = ""
         if resolved_cas and resolved_cas != merged_cas:
             warnings.append(
                 f"{display_name}: CAS {merged_cas} 与检索结果 {resolved_cas} 不一致，已采用 {resolved_cas}"
@@ -239,13 +268,17 @@ def _resolve_fields(
             updates["molar_mass"] = by_cas["molar_mass"]
 
     gap_name = canon_name if spec else display_name
-    updates.update(
-        _chemtools_gap_fill(
-            gap_name,
-            has_smiles=bool(updates.get("smiles") or merged_smiles),
-            has_cas=bool(updates.get("cas_no") or merged_cas),
+    # Audit D-05: chemtools (PubChem) gap-fill was the one external call
+    # not gated by ``network`` — network=False still touched the network,
+    # breaking the substitution-scoring latency/offline guarantee.
+    if network:
+        updates.update(
+            _chemtools_gap_fill(
+                gap_name,
+                has_smiles=bool(updates.get("smiles") or merged_smiles),
+                has_cas=bool(updates.get("cas_no") or merged_cas),
+            )
         )
-    )
 
     # P1: 网络检索兜底 — ChemCrow/PubChem 全 miss 的长尾材料名，Tavily 检索补 CAS。
     # Material-substitution scoring passes network=False to avoid multi-second
@@ -257,6 +290,13 @@ def _resolve_fields(
 
     if not component_type and not updates.get("component_type") and (role or updates.get("role")):
         updates["component_type"] = role or updates.get("role")
+
+    # Final C18 net (audit D-04): no source — catalog, lookup, by-CAS,
+    # chemtools, web — may leave a checksum-invalid CAS in the updates.
+    final_cas = str(updates.get("cas_no") or "").strip()
+    if final_cas and not _cas_checksum_ok(final_cas):
+        warnings.append(f"{display_name}: CAS {final_cas!r} 校验失败，已忽略")
+        updates["cas_no"] = empty_cas
 
     return updates, warnings
 
@@ -288,6 +328,7 @@ def enrich_component(comp: RecommendedFormulaComponent, *, network: bool = True)
         molar_mass=comp.molar_mass,
         component_type=comp.component_type,
         network=network,
+        empty_cas="",
     )
     return comp.model_copy(update=updates) if updates else comp
 
@@ -297,8 +338,10 @@ def enrich_formulation(form: Formulation, *, network: bool = True) -> Formulatio
     return form.model_copy(update={"ingredients": ingredients})
 
 
-def component_to_ingredient(comp: RecommendedFormulaComponent) -> Ingredient:
-    enriched = enrich_component(comp)
+def component_to_ingredient(
+    comp: RecommendedFormulaComponent, *, network: bool = True
+) -> Ingredient:
+    enriched = enrich_component(comp, network=network)
     weight = enriched.weight_pct
     if weight is None:
         weight = 0.0
@@ -323,8 +366,10 @@ def component_to_ingredient(comp: RecommendedFormulaComponent) -> Ingredient:
     )
 
 
-def ingredient_to_component(ing: Ingredient) -> RecommendedFormulaComponent:
-    enriched = enrich_ingredient(ing)
+def ingredient_to_component(
+    ing: Ingredient, *, network: bool = True
+) -> RecommendedFormulaComponent:
+    enriched = enrich_ingredient(ing, network=network)
     return RecommendedFormulaComponent(
         component_type=enriched.component_type or enriched.role,
         name=enriched.name,
@@ -343,8 +388,10 @@ def ingredient_to_component(ing: Ingredient) -> RecommendedFormulaComponent:
     )
 
 
-def recommended_to_formulation(rec: RecommendedFormula) -> Formulation:
-    ingredients = [component_to_ingredient(c) for c in rec.components]
+def recommended_to_formulation(
+    rec: RecommendedFormula, *, network: bool = True
+) -> Formulation:
+    ingredients = [component_to_ingredient(c, network=network) for c in rec.components]
     if not ingredients:
         raise ValueError(f"RecommendedFormula {rec.name!r} has no components")
     total = sum(i.weight_pct for i in ingredients)
@@ -374,7 +421,9 @@ def formulation_to_recommended(
         domain=enriched.domain,
         rationale=enriched.rationale,
         objectives_summary=objectives_summary,
-        components=[ingredient_to_component(i) for i in enriched.ingredients],
+        # Already enriched above: the per-ingredient conversion must not
+        # re-run network gap-fill a second time (audit D-05附带).
+        components=[ingredient_to_component(i, network=False) for i in enriched.ingredients],
         predicted=dict(enriched.predicted),
         score=enriched.score,
         warnings=list(enriched.warnings),
@@ -524,6 +573,7 @@ def validate_recommended_formulas(
                 mf=comp.mf,
                 molar_mass=comp.molar_mass,
                 component_type=comp.component_type,
+                empty_cas="",
             )
             warnings.extend(comp_warnings)
             # P1: LLM 输出的 smiles 结构校验（MolJSON/RDKit 回读）。
