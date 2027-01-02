@@ -143,3 +143,23 @@ def test_coa_falls_back_to_ts_factory_indicators(env):
     rows = coa["content"]["sections"][1]["tables"][0]["rows"]
     assert {r[0] for r in rows} == {"不挥发物含量", "细度"}  # 只取 TS 出厂检验指标，不含附着力
     assert coa["content"]["meta"]["overall"] == "PASS"
+
+
+def test_coa_ts_target_only_factory_indicator_is_no_data(env):
+    """PLM-02: a TS factory indicator with only spec_target must not
+    become a free PASS (nor vanish) in the COA fallback."""
+    c, rid, pid = env["client"], env["rid"], env["pid"]
+    indicators = INDICATORS + [
+        {"key": "gloss", "label": "光泽", "unit": "GU", "spec_target": 80,
+         "test_method": "GB/T 9754", "is_factory_inspection": True}]
+    gen_doc_ok(c, rid, {
+        "doc_type": "ts", "ts": {"indicators": indicators, "inspection": {"sampling": "每批抽检"}}})
+    bid = c.post(f"/api/plm/products/{pid}/batches", json={"batch_no": "B-TS-2", "revision_id": rid}).json()["id"]
+    c.post(f"/api/plm/batches/{bid}/qc-results", json={"results": [
+        {"metric": "solids", "value": 57.1, "unit": "%"},
+        {"metric": "fineness", "value": 35, "unit": "μm"},
+        {"metric": "gloss", "value": 80, "unit": "GU"}]})
+    coa = gen_doc_ok(c, rid, {"doc_type": "coa", "coa": {"batch_id": bid}})
+    assert coa["content"]["meta"]["verdicts"]["gloss"] == "NO_DATA"
+    assert coa["content"]["meta"]["overall"] == "INCOMPLETE"
+    assert any("未设定判定限值" in w for w in coa["content"]["validation"]["warnings"])

@@ -122,7 +122,7 @@ def test_route_line_caps():
     # the test stops at the first overrun, so plm_ws.py only surfaced
     # once plm.py was back under its cap.
     caps = {
-        "api/chat.py": 146,
+        "api/chat.py": 150,  # audit batch0 owner binding (+4)
         "api/plm.py": 2098,
         "api/plm_ws.py": 200,
     }

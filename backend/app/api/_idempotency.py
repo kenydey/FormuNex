@@ -51,7 +51,9 @@ def enqueue_outbox(operation: str, payload: dict, *, owner_id: str | None = None
       logged, as before.
     """
     try:
-        key = idempotency_key(operation, payload)
+        # Audit P1-2: owner is part of the key, so the same payload from
+        # two users is two rows / two task ids, never a shared task.
+        key = idempotency_key(operation, payload, owner_id=owner_id)
     except Exception:
         logger.exception("outbox enqueue failed computing idempotency key (non-fatal)")
         return None

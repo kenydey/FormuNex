@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildRowDiff, casChecksumOk, casStatus, csvCell, deepDiffSummary, leaderboardToCsv, lineageTrend, paretoFront,
+  branchHead, buildRowDiff, casChecksumOk, casStatus, csvCell, deepDiffSummary, leaderboardToCsv, lineageTrend, paretoFront,
   planVsActual, previousVersion, shiftAfterRemove, specText, valueMeetsSpec, versionTree, warningActions, weightTotal,
 } from "./logic";
 import type { FormulationVersion, WorkbenchRow } from "./types";
@@ -66,6 +66,15 @@ describe("versions", () => {
     const roots = versionTree(vs);
     expect(roots.map((r) => r.name)).toEqual(["v1", "v5"]);
     expect(roots[0].children[0].children.map((c) => c.name)).toEqual(["v3", "v4"]);
+  });
+  it("parents a new revision onto the branch head, not the last row (audit F1)", () => {
+    // vs branches at b: leaves are c, d, e. Last row e is an orphan root;
+    // the head is the highest-version leaf.
+    expect(branchHead(vs)?.id).toBe("e");
+    expect(branchHead(vs.slice(0, 4))?.id).toBe("d");
+    // A non-leaf last row (out-of-order list) must not be chosen.
+    expect(branchHead([ver("a", 1, null), ver("c", 3, "b"), ver("b", 2, "a")])?.id).toBe("c");
+    expect(branchHead([])).toBeUndefined();
   });
   it("finds the predecessor", () => {
     expect(previousVersion(vs, vs[3])?.id).toBe("b");

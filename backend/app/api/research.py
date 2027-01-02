@@ -79,8 +79,9 @@ def start_recommend_research(body: ResearchRequest, request: Request) -> JSONRes
         "prefer_materials_catalog": bool(body.prefer_materials_catalog),
         "relation_insight": bool(body.relation_insight),
     }
-    outbox_id = _enqueue_outbox("research_recommend", payload)
-    return submit(run_recommend_task, payload, "recommend", outbox_id=outbox_id, owner_id=request_owner(request))
+    owner = request_owner(request)
+    outbox_id = _enqueue_outbox("research_recommend", payload, owner_id=owner)
+    return submit(run_recommend_task, payload, "recommend", outbox_id=outbox_id, owner_id=owner)
 
 
 @router.post("/research/deep", status_code=202)
@@ -94,8 +95,9 @@ def start_deep_research(body: DeepResearchRequest, request: Request) -> JSONResp
         "sources": [s.model_dump() for s in body.sources],
         "query": body.query or body.topic,
     }
-    outbox_id = _enqueue_outbox("research_deep", payload)
-    return submit(run_deep_research_task, payload, "deep_research", outbox_id=outbox_id, owner_id=request_owner(request))
+    owner = request_owner(request)
+    outbox_id = _enqueue_outbox("research_deep", payload, owner_id=owner)
+    return submit(run_deep_research_task, payload, "deep_research", outbox_id=outbox_id, owner_id=owner)
 
 
 @router.post("/research/modify", status_code=202)
@@ -127,7 +129,8 @@ def modify_recommendation(body: ModifyRequest, request: Request) -> JSONResponse
         "base_formulas": [f.model_dump() for f in base_formulas],
         "n": body.n,
     }
-    return submit(run_recommend_task, payload, "recommend", outbox_id=_enqueue_outbox("research_recommend", payload), owner_id=request_owner(request))
+    owner = request_owner(request)
+    return submit(run_recommend_task, payload, "recommend", outbox_id=_enqueue_outbox("research_recommend", payload, owner_id=owner), owner_id=owner)
 
 
 # ── RAG backend status ──────────────────────────────────────────────────

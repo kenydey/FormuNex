@@ -113,7 +113,7 @@ def _run_upload(tmp_path, monkeypatch, name: str, content: bytes) -> dict:
     from app.services import colbert_store
     from app.worker import tasks
 
-    monkeypatch.setattr(colbert_store, "index_evidence", lambda ev: None)
+    monkeypatch.setattr(colbert_store, "index_evidence", lambda ev, **kw: None)
     f = tmp_path / name
     f.write_bytes(content)
     return tasks._file_ingest_impl("t-" + name, {"files": [{"name": name, "path": str(f)}], "dir": None})

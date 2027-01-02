@@ -40,6 +40,8 @@ export interface SourcedClaim {
   confidence: number;
   status: "supported" | "weak" | "unsupported";
   raw_verdict?: string | null;
+  // 审核批 1：置信度被弱来源封顶时的封顶来源标记（wiki/web/wiki+web）。
+  capped_by?: string | null;
 }
 
 export interface ClarificationOption {

@@ -143,9 +143,67 @@ def test_gbt8170_rounding_is_half_to_even():
     (SpecItem("look", text="均匀无结块"), ResultItem("look", value_text="均匀", conforms=True), "PASS"),
     (SpecItem("look", text="均匀无结块"), ResultItem("look", value_text="有结块", conforms=False), "FAIL"),
     (SpecItem("solids", min=55), None, "NO_DATA"),
+    # PLM-01: units are reconciled before comparing bare numbers.
+    (SpecItem("voc", unit="g/L", min=400), ResultItem("voc", 350_000, unit="mg/L"), "FAIL"),  # 350 g/L; bare would PASS
+    (SpecItem("voc", unit="g/L", max=420), ResultItem("voc", 420_000, unit="mg/L"), "PASS"),  # exactly 420 g/L
+    (SpecItem("density", unit="g/cm³", min=1.3, max=1.4), ResultItem("density", 1350, unit="kg/m³"), "PASS"),
+    (SpecItem("density", unit="g/cm³", min=1.3, max=1.4), ResultItem("density", 1500, unit="kg/m3"), "FAIL"),
+    (SpecItem("visc", unit="s", max=90), ResultItem("visc", 1.5, unit="min"), "PASS"),  # 90 s, inclusive
+    (SpecItem("voc", unit="g/L", max=420), ResultItem("voc", 42, unit="%"), "NO_DATA"),  # unconvertible, not PASS
+    (SpecItem("solids", unit="%", min=55), ResultItem("solids", 0.57, unit="g/L"), "NO_DATA"),
+    (SpecItem("voc", unit="g/L", max=420), ResultItem("voc", 400, unit="g/l"), "PASS"),  # alias = same unit
+    (SpecItem("solids", unit="%", min=55, max=60), ResultItem("solids", 57.2), "PASS"),  # legacy: no unit recorded
+    # PLM-02: no criterion (empty / target-only spec) is never PASS.
+    (SpecItem("x"), ResultItem("x", 999), "NO_DATA"),
+    (SpecItem("x"), ResultItem("x", -5), "NO_DATA"),
+    (SpecItem("gloss", unit="GU", target=80), ResultItem("gloss", 80, unit="GU"), "NO_DATA"),  # on target ≠ PASS
+    (SpecItem("gloss", unit="GU", target=80), ResultItem("gloss", 10, unit="GU"), "NO_DATA"),
+    (SpecItem("look", text=""), ResultItem("look", value_text="均匀", conforms=True), "NO_DATA"),
+    (SpecItem("look"), ResultItem("look", value_text="均匀", conforms=True), "NO_DATA"),
+    (SpecItem("gloss", unit="GU", target=80, min=70), ResultItem("gloss", 80, unit="GU"), "PASS"),  # limit + target judges on limit
 ])
 def test_coa_judgement(spec, result, verdict):
     assert judge(spec, result)[0] == verdict
+
+
+def test_coa_unconvertible_unit_is_incomplete_with_warning():
+    """PLM-01: a unit mismatch that cannot convert blocks issuance explicitly."""
+    specs = [SpecItem("voc", "VOC", "g/L", "GB/T 23986", max=420)]
+    doc = build_coa(CoaContext(PRODUCT, COMPANY, {"batch_no": "B1"}, specs,
+                               [ResultItem("voc", 42, unit="%")]))
+    assert doc["meta"]["verdicts"] == {"voc": "NO_DATA"}
+    assert doc["meta"]["overall"] == "INCOMPLETE" and not doc["meta"]["issuable"]
+    assert any("无法换算" in w and "g/L" in w for w in doc["validation"]["warnings"])
+    row = doc["sections"][1]["tables"][0]["rows"][0]
+    assert row[3] == "42 %"  # shown in its measured unit, not silently as g/L
+
+
+def test_coa_target_only_spec_cannot_pad_overall_pass():
+    """PLM-02: a derived release_spec with only a target (the shape
+    derive_release_specs emits) is NO_DATA and blocks issuance."""
+    from app.domain.project_workspace import derive_release_specs
+
+    derived = derive_release_specs(
+        [{"metric": "gloss", "display_name": "光泽", "is_release_indicator": True,
+          "target_value": 80, "unit": "GU"}], [])
+    specs = [SpecItem("solids", "固含量", "%", "GB/T 1725", 55, 60),
+             SpecItem(**derived[0])]  # must not crash on the target key
+    doc = build_coa(CoaContext(PRODUCT, COMPANY, {"batch_no": "B1"}, specs,
+                               [ResultItem("solids", 57.2, unit="%"),
+                                ResultItem("gloss", 80, unit="GU")]))
+    assert doc["meta"]["verdicts"] == {"solids": "PASS", "gloss": "NO_DATA"}
+    assert doc["meta"]["overall"] == "INCOMPLETE" and not doc["meta"]["issuable"]
+    assert any("未设定判定限值" in w and "光泽" in w for w in doc["validation"]["warnings"])
+    gloss_row = doc["sections"][1]["tables"][0]["rows"][1]
+    assert "目标值" in gloss_row[2] and "无判定限值" in gloss_row[2]
+
+
+def test_coa_converted_value_is_shown_in_spec_unit():
+    specs = [SpecItem("density", "密度", "g/cm³", "GB/T 6750", 1.3, 1.4)]
+    doc = build_coa(CoaContext(PRODUCT, COMPANY, {"batch_no": "B1"}, specs,
+                               [ResultItem("density", 1350, unit="kg/m³")]))
+    assert doc["meta"]["overall"] == "PASS"
+    assert doc["sections"][1]["tables"][0]["rows"][0][3] == "1.35"
 
 
 def test_coa_overall_conclusion():
@@ -324,6 +382,20 @@ def test_label_tds_and_coa(api):
     failed = gen_doc(client, rid, {"doc_type": "coa", "coa": {}})
     assert failed.get("state") == "failed", failed
     assert "批次" in (failed.get("message") or ""), failed
+
+
+def test_coa_qc_unit_is_carried_into_judgement(api):
+    """PLM-01: the QC row's unit reaches judge() — visc in min converts to
+    the spec's seconds, solids in g/L against a % spec cannot be judged."""
+    client, pid, rid = api
+    bid = client.post(f"/api/plm/products/{pid}/batches", json={"batch_no": "B-UNIT-1"}).json()["id"]
+    client.post(f"/api/plm/batches/{bid}/qc-results", json={"results": [
+        {"metric": "solids", "value": 57.1, "unit": "g/L"},
+        {"metric": "visc", "value": 1.5, "unit": "min"}]})
+    coa = gen_doc_ok(client, rid, {"doc_type": "coa", "coa": {"batch_id": bid}})
+    assert coa["content"]["meta"]["verdicts"] == {"solids": "NO_DATA", "visc": "PASS"}
+    assert coa["content"]["meta"]["overall"] == "INCOMPLETE"
+    assert any("无法换算" in w for w in coa["content"]["validation"]["warnings"])
 
 
 def test_tds_features_and_applications_split_string_and_list():

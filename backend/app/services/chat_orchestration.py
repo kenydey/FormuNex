@@ -243,7 +243,7 @@ def _augment_with_kb(
             k_semantic=settings.kb_chat_top_k,
         )
         if include_entity_resolution:
-            resolution = build_resolution_summary(question)
+            resolution = build_resolution_summary(question, project_id=project_id)
         kg_stats = result.stats
         added = max(0, len(result.evidence) - len(sources)) + wiki_added
         return result.evidence, added, resolution, kg_stats
@@ -427,7 +427,8 @@ _ABSTAIN_TEMPLATE = (
 _ABSTAIN_REASON_NO_EVIDENCE = "未检索到任何可用证据"
 
 _ABSTAIN_REASON_UNSUPPORTED = (
-    "已检索到的证据不足以支撑可靠回答（{n_claims} 条论断中 {n_unsupported} 条缺乏证据支撑），"
+    "已检索到的证据不足以支撑可靠回答（{n_claims} 条论断中 {n_not_supported} 条"
+    "未获充分证据支撑——缺乏支撑、证据不足或相互冲突），"
 )
 
 
@@ -764,16 +765,24 @@ def _apply_answer_gates(
 
     base_threshold = float(settings.chat_abstention_threshold or 0.5)
     should_abstain = False
-    n_claims, n_unsupported = 0, 0
+    n_claims, n_not_supported = 0, 0
     if not citations:
         should_abstain = True
     elif verified:
         n_claims = len(verified)
-        n_unsupported = sum(
-            1 for v in verified if v.verdict == ClaimVerdict.unsupported
+        # 审核批 1（05-chat #1）：分子计全部"未获充分支撑"的论断——
+        # unsupported + insufficient（weak）+ conflicting。旧口径只数
+        # unsupported，全 insufficient/conflicting 的答案不拒答。阈值
+        # 本身不动（不放宽红线），只是计数口径补全；未知判词同样
+        # 计入（fail-closed）。
+        n_not_supported = sum(
+            1 for v in verified if v.verdict != ClaimVerdict.supported
         )
-    elif verified is None:
+    else:
         # P0-1: 拒答门去耦合 claim-check —— claim-check 关闭时不能静默放行。
+        # 审核批 1（05-chat #1）：verified=[]（claim 抽取为空/结构化空）
+        # 与 verified is None 同样回退引用启发式，旧代码两分支都不走、
+        # 有 citations 即放行。
         # 回退到引用启发式：引用整体过弱（max relevance<0.3）或单条中等引用（<2条且<0.5）则拒答。
         # 单条强引用（≥0.5）仍放行，避免误杀。
         n_cit = len(citations)
@@ -788,8 +797,8 @@ def _apply_answer_gates(
         if max_rel < 0.3 or (n_cit < 2 and max_rel < 0.5):
             should_abstain = True
             logger.info(
-                "chat abstention gate fired (claim-check off, citation heuristic): "
-                "citations=%d max_relevance=%.3f",
+                "chat abstention gate fired (no verified claims, "
+                "citation heuristic): citations=%d max_relevance=%.3f",
                 n_cit, max_rel,
             )
     threshold = adaptive_abstention_threshold(
@@ -797,12 +806,12 @@ def _apply_answer_gates(
         estimate_difficulty(question=question, answer=gated_answer, n_claims=n_claims),
     )
     if not should_abstain and verified:
-        if n_claims and n_unsupported / n_claims > threshold:
+        if n_claims and n_not_supported / n_claims > threshold:
             should_abstain = True
     if should_abstain:
         if n_claims:
             reason = _ABSTAIN_REASON_UNSUPPORTED.format(
-                n_claims=n_claims, n_unsupported=n_unsupported
+                n_claims=n_claims, n_not_supported=n_not_supported
             )
         else:
             reason = _ABSTAIN_REASON_NO_EVIDENCE + "，"
@@ -811,39 +820,60 @@ def _apply_answer_gates(
         # P1-c: 拒答时清空 claims —— 避免前端收到"证据不足"+被丢弃答案的 claims
         sourced_claims = []
         logger.info(
-            "chat abstention gate fired: citations=%d claims=%d unsupported=%d threshold=%.2f",
+            "chat abstention gate fired: citations=%d claims=%d "
+            "not_supported=%d threshold=%.2f",
             len(citations or []),
             n_claims,
-            n_unsupported,
+            n_not_supported,
             threshold,
         )
 
-    # QA-12：Wiki 封顶的消费方——仅由 Wiki 支撑的 supported 论断（confidence
-    # 被封顶到 wiki_claim_confidence_cap 之下）进 notices，提示用户弱支撑；
-    # 否则封顶只是无人消费的数字。supported 默认 0.9，封顶值 0.6，故
-    # status == "supported" 且 confidence <= cap（< 0.9）即被封顶过的论断。
-    # 拒答时 claims 已清空，不会误报。
+    # QA-12：弱来源封顶的消费方——被封顶的 supported 论断进 notices，
+    # 提示用户弱支撑；否则封顶只是无人消费的数字。审核批 1（05-chat
+    # #11）：判定依据是 build_sourced_claims 显式标记的 capped_by，
+    # 不再用 confidence 数值反推（web-only 封顶 0.5/0.6 曾误报为
+    # wiki 封顶）。拒答时 claims 已清空，不会误报。
     try:
-        cap = float(getattr(settings, "wiki_claim_confidence_cap", 1.0) or 1.0)
-        if sourced_claims and cap < 0.9:
-            n_capped = sum(
+        if sourced_claims:
+            from ..services.chat_claims import _clamped_cap
+
+            n_wiki_capped = sum(
                 1
                 for sc in sourced_claims
                 if sc.status == "supported"
-                and 0 < float(sc.confidence or 0) <= cap
+                and getattr(sc, "capped_by", None) == "wiki"
             )
-            if n_capped:
+            if n_wiki_capped:
+                cap = _clamped_cap(
+                    getattr(settings, "wiki_claim_confidence_cap", None), 1.0
+                )
                 notices.append(
                     {
                         "code": "wiki_only_support_capped",
                         "message": (
-                            f"{n_capped} 条论断仅由 Wiki 内容支撑，置信度已封顶"
-                            f"为 {cap}，请结合原始文献复核后再采信。"
+                            f"{n_wiki_capped} 条论断仅由 Wiki 内容支撑，"
+                            f"置信度已封顶为 {cap}，请结合原始文献复核后再采信。"
+                        ),
+                    }
+                )
+            n_mixed_capped = sum(
+                1
+                for sc in sourced_claims
+                if sc.status == "supported"
+                and getattr(sc, "capped_by", None) == "wiki+web"
+            )
+            if n_mixed_capped:
+                notices.append(
+                    {
+                        "code": "wiki_web_support_capped",
+                        "message": (
+                            f"{n_mixed_capped} 条论断仅由 Wiki 与网页内容支撑，"
+                            "置信度已按较弱来源封顶，请结合原始文献复核后再采信。"
                         ),
                     }
                 )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("wiki cap notice skipped: %s", exc)
+        logger.debug("weak-source cap notice skipped: %s", exc)
 
     # QA-19：超 _MAX_CLAIMS（20 句）未验证的尾部论断进 notices（用户可见），
     # 不再只进 sources_audit JSON。只提示、不改拒答门分母、不改采样策略

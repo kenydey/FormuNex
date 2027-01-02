@@ -27,6 +27,28 @@ except Exception:  # pragma: no cover - never block worker boot on this
 
 settings = get_settings()
 
+# Audit W-P1-2: with acks_late, the Redis broker redelivers a message whose
+# visibility timeout expires while the task is still running — kombu's
+# default is 3600s, far below the 18000s hard time limit, so every task
+# running over an hour was executed a second time concurrently. The
+# visibility timeout must exceed the longest a task may legitimately run:
+# the configured soft/hard limits and every registered task's own
+# time-limit override, plus a margin for the hard-limit kill and ack.
+# Derived, never a literal, so raising a limit in config (or a task
+# override) raises this with it. Trade-off: a worker that dies mid-task
+# now waits this long for broker redelivery; outbox recovery
+# (recover_stalled) remains the primary path for outbox tasks.
+_VISIBILITY_MARGIN_S = 3600
+
+
+def visibility_timeout_s(hard_limit_s, soft_limit_s, task_time_limits=()) -> int:
+    """Broker visibility timeout derived from the task time limits."""
+    longest = max(
+        [int(hard_limit_s or 0), int(soft_limit_s or 0)]
+        + [int(limit or 0) for limit in task_time_limits]
+    )
+    return longest + _VISIBILITY_MARGIN_S
+
 # The protocol is named explicitly on every Redis connection (app/redis_compat.py): redis-py 8 opens with RESP3 (`HELLO 3`),
 # which Redis < 6 - the Windows ports, Ubuntu 20.04 - answers with "unknown command". The result backend reads it from its URL;
 # kombu has no such option, so the broker goes through a transport that adds it.
@@ -117,6 +139,22 @@ celery_app.conf.beat_schedule = _beat_schedule
 
 # Register Celery tasks on import.
 import app.worker.tasks  # noqa: F401
+
+# W-P1-2: set after task registration so per-task time-limit overrides
+# (kg_relations_rebuild 7200s is the longest) feed the derivation; no
+# broker connection is made during import, so producers and workers only
+# ever see the derived value.
+celery_app.conf.broker_transport_options = {
+    "visibility_timeout": visibility_timeout_s(
+        settings.celery_hard_time_limit_s,
+        settings.celery_soft_time_limit_s,
+        [
+            limit
+            for task in celery_app.tasks.values()
+            for limit in (task.time_limit, task.soft_time_limit)
+        ],
+    )
+}
 
 # ── OCSR prewarm ───────────────────────────────────────────────────────────
 # MolScribe 跑在独立 venv 的 worker 里；`import` 即加载模型（~35s），否则会落在首个

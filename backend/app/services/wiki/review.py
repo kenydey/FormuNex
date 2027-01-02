@@ -107,6 +107,7 @@ def apply_page_review(
         source_ids=list(row.source_ids or []),
         flags=list(flags),
         replace_source_ids=True,
+        project_id=row.project_id,
     )
     return {
         "ok": True,

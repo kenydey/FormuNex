@@ -309,10 +309,13 @@ def link_one_source(source_id: str) -> KGLinkReport:
 
 
 @router.get("/resolve", response_model=EntityResolveResponse)
-def resolve(q: str = Query(min_length=1)) -> EntityResolveResponse:
+def resolve(
+    q: str = Query(min_length=1),
+    project_id: str | None = Query(default=None),
+) -> EntityResolveResponse:
     if not kg_enabled():
         raise HTTPException(status_code=409, detail="知识图谱未启用（FORMUNEX_KG_ENABLED）")
-    return resolve_query(q)
+    return resolve_query(q, project_id=project_id)
 
 
 @router.get("/graph")
@@ -344,10 +347,11 @@ def entity_relations(
     direction: str = Query(default="both", pattern="^(both|outgoing|incoming)$"),
     extraction_method: str | None = Query(default=None, description="Filter by extraction_method: rule|llm|measured|vision_table"),
     limit: int = Query(default=50, ge=1, le=200),
+    project_id: str | None = Query(default=None),
 ) -> list[KGRelationView]:
     if not kg_enabled():
         raise HTTPException(status_code=409, detail="知识图谱未启用（FORMUNEX_KG_ENABLED）")
-    return get_entity_relations(entity_id, direction=direction, extraction_method=extraction_method, limit=limit)
+    return get_entity_relations(entity_id, direction=direction, extraction_method=extraction_method, limit=limit, project_id=project_id)
 
 
 @router.get("/path", response_model=KGPathResponse)
@@ -355,10 +359,11 @@ def entity_path(
     src: str = Query(min_length=1),
     dst: str = Query(min_length=1),
     max_depth: int = Query(default=4, ge=1, le=8),
+    project_id: str | None = Query(default=None),
 ) -> KGPathResponse:
     if not kg_enabled():
         raise HTTPException(status_code=409, detail="知识图谱未启用（FORMUNEX_KG_ENABLED）")
-    return find_path(src, dst, max_depth=max_depth)
+    return find_path(src, dst, max_depth=max_depth, project_id=project_id)
 
 
 @router.get("/discover/substitutes", response_model=KGSubstituteDiscoverResponse)
@@ -366,25 +371,27 @@ def substitute_discover(
     entity_id: str | None = Query(default=None),
     q: str | None = Query(default=None),
     limit: int = Query(default=10, ge=1, le=50),
+    project_id: str | None = Query(default=None),
 ) -> KGSubstituteDiscoverResponse:
     if not kg_enabled():
         raise HTTPException(status_code=409, detail="知识图谱未启用（FORMUNEX_KG_ENABLED）")
     resolved_id = entity_id
     if not resolved_id and q:
-        resolved = resolve_query(q)
+        resolved = resolve_query(q, project_id=project_id)
         if resolved.chemicals:
             resolved_id = resolved.chemicals[0].id
         elif resolved.trade_products:
             resolved_id = resolved.trade_products[0].id
     if not resolved_id:
         raise HTTPException(status_code=400, detail="请提供 entity_id 或可解析的 q 参数")
-    return discover_substitutes(resolved_id, limit=limit)
+    return discover_substitutes(resolved_id, limit=limit, project_id=project_id)
 
 
 @router.get("/contradictions", response_model=KGContradictionResponse)
 def contradictions(
     entity_id: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
 ) -> KGContradictionResponse:
     """KG v10 — 文献关系 vs 团队实测的矛盾检测（只读视图）。
 
@@ -395,9 +402,9 @@ def contradictions(
     if not kg_enabled():
         raise HTTPException(status_code=409, detail="知识图谱未启用（FORMUNEX_KG_ENABLED）")
     if entity_id:
-        return detect_contradictions(entity_id)
+        return detect_contradictions(entity_id, project_id=project_id)
     if q:
-        return detect_contradictions_by_query(q)
+        return detect_contradictions_by_query(q, project_id=project_id)
     raise HTTPException(status_code=400, detail="请提供 entity_id 或可解析的 q 参数")
 
 

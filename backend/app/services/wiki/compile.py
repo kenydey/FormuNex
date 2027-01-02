@@ -34,6 +34,43 @@ logger = logging.getLogger(__name__)
 
 _CAS_RE = re.compile(r"^\d{2,7}-\d{2}-\d$")
 
+def _resolve_scoped_path(store, path: str, project_id: str | None) -> tuple[str, str | None]:
+    """KB26-04: canonical wiki paths are global names (material/chemical/…),
+    so the first scope to compile owns the canonical path. A different
+    scope must neither claim/overwrite it nor merge its evidence blocks
+    into its own page — it compiles to a scope-owned fallback path
+    (``materials/project-<key>-<hash>/<file>`` / ``materials/global/…``)
+    and only ever reads markdown from a page of its own scope.
+
+    Returns ``(resolved_path, existing_markdown_or_None)``.
+    """
+    row = store.get_by_path(path)
+    if row is None:
+        # No DB row: an orphan file has unknown provenance — never merge it.
+        return path, None
+    if (row.project_id or None) == (project_id or None):
+        return path, store.read_markdown(path)
+    directory, _, filename = path.rpartition("/")
+    if project_id:
+        digest = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:8]
+        segment = f"project-{safe_key(project_id, limit=40)}-{digest}"
+    else:
+        segment = "global"
+    fallback = f"{directory}/{segment}/{filename}" if directory else f"{segment}/{filename}"
+    fb_row = store.get_by_path(fallback)
+    if fb_row is None:
+        return fallback, None
+    if (fb_row.project_id or None) == (project_id or None):
+        return fallback, store.read_markdown(fallback)
+    # Hash-prefix collision with another scope's fallback: disambiguate
+    # with the full project digest (still deterministic per scope).
+    digest = hashlib.sha256((project_id or "global").encode("utf-8")).hexdigest()[:16]
+    fallback2 = f"{directory}/{segment}-{digest}/{filename}" if directory else f"{segment}-{digest}/{filename}"
+    fb2_row = store.get_by_path(fallback2)
+    if fb2_row is not None and (fb2_row.project_id or None) == (project_id or None):
+        return fallback2, store.read_markdown(fallback2)
+    return fallback2, None
+
 
 def compile_source(source_id: str, *, source_hash: str | None = None) -> dict[str, Any]:
     """Merge one ingested source into wiki pages. Never raises to callers.
@@ -180,9 +217,10 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
     title_hint = (doc.title or doc.filename or sid)[:120]
 
     for key, info in materials.items():
-        path = material_path(key)
+        path, existing_md = _resolve_scoped_path(
+            store, material_path(key), doc_project_id
+        )
         entity_id = material_entity_id(key)
-        existing_md = store.read_markdown(path)
         source_ids = [sid]
         flags: list[str] = []
         evidence: list[str] = []
@@ -251,9 +289,10 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
         updated.append(row.path)
 
     for cas, info in chemicals.items():
-        path = chemical_path(cas=cas)
+        path, existing_md = _resolve_scoped_path(
+            store, chemical_path(cas=cas), doc_project_id
+        )
         entity_id = chemical_entity_id(cas=cas)
-        existing_md = store.read_markdown(path)
         source_ids = [sid]
         flags: list[str] = []
         evidence: list[str] = []
@@ -318,7 +357,9 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
     if guide is not None:
         for pname, bound in (guide.parameter_space or {}).items():
             key = safe_key(pname)
-            path = system_path(pname)
+            path, _scoped_md = _resolve_scoped_path(
+                store, system_path(pname), doc_project_id
+            )
             bounds = [
                 {
                     "name": pname,
@@ -327,7 +368,7 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
                     "unit": bound.unit or "",
                 }
             ]
-            existing_md = store.read_markdown(path)
+            existing_md = _scoped_md
             source_ids = [sid]
             flags: list[str] = []
             evidence: list[str] = []
@@ -397,8 +438,9 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
         # Mechanism page from summary
         if (guide.summary or "").strip() and guide.status != "degraded":
             mkey = safe_key((guide.key_entities or ["mechanism"])[0])[:80]
-            path = mechanism_path(mkey)
-            existing_md = store.read_markdown(path)
+            path, existing_md = _resolve_scoped_path(
+                store, mechanism_path(mkey), doc_project_id
+            )
             source_ids = [sid]
             flags = []
             evidence = []
@@ -460,8 +502,9 @@ def _compile_source_impl(source_id: str, *, source_hash: str | None = None) -> d
             if not text or not _pit_re.search(text):
                 continue
             pkey = safe_key(text)[:80]
-            path = pitfall_path(pkey)
-            existing_md = store.read_markdown(path)
+            path, existing_md = _resolve_scoped_path(
+                store, pitfall_path(pkey), doc_project_id
+            )
             source_ids = [sid]
             flags = []
             evidence = []

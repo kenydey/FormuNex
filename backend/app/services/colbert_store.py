@@ -40,6 +40,23 @@ class ColbertDocMetadata(BaseModel):
     identifier: str = ""
     title: str = ""
     indexed_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # KB26-02: registry 项目维度。None = 全局语料（种子/公开文献）；
+    # 非 None 时仅该项目（及 include_global 的全局条目）可检索。
+    project_id: str | None = None
+    # 来源 SourceDocument id，删源/归档时按此同步清理 registry。
+    source_id: str | None = None
+
+
+# 旧格式 registry 中 source_type=local 的条目无项目维度、归属不明：
+# 隔离到哨兵项目下，任何检索都不可见，须重新入库才恢复（fail-closed，
+# 不把历史私有上传继续当全局语料暴露）。
+_LEGACY_UNKNOWN_PROJECT = "__legacy_unknown__"
+
+
+class _RegistryEntry(BaseModel):
+    evidence: Evidence
+    project_id: str | None = None
+    source_id: str | None = None
 
 
 class ColbertDocument(BaseModel):
@@ -138,18 +155,34 @@ def _evidence_registry_path(settings: Settings, collection: str) -> Path:
     return _collection_dir(settings, collection) / "evidence_registry.json"
 
 
-def _load_registry(settings: Settings, collection: str) -> dict[str, Evidence]:
+def _load_registry(settings: Settings, collection: str) -> dict[str, _RegistryEntry]:
     path = _evidence_registry_path(settings, collection)
     if not path.exists():
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: Evidence.model_validate(v) for k, v in raw.items()}
+        out: dict[str, _RegistryEntry] = {}
+        for k, v in raw.items():
+            if isinstance(v, dict) and "evidence" in v:
+                out[k] = _RegistryEntry.model_validate(v)
+            else:
+                # 旧格式：裸 Evidence，无项目维度。公开来源按全局语料
+                # 迁移；local（上传/粘贴）归属不明，隔离不可见。
+                ev = Evidence.model_validate(v)
+                project_id = (
+                    _LEGACY_UNKNOWN_PROJECT
+                    if _infer_source_type(ev) == "local"
+                    else None
+                )
+                out[k] = _RegistryEntry(evidence=ev, project_id=project_id)
+        return out
     except Exception as exc:
         return degrade_return(logger, exc, "Failed to load evidence registry", {})
 
 
-def _save_registry(settings: Settings, collection: str, registry: dict[str, Evidence]) -> None:
+def _save_registry(
+    settings: Settings, collection: str, registry: dict[str, _RegistryEntry]
+) -> None:
     path = _evidence_registry_path(settings, collection)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {k: v.model_dump() for k, v in registry.items()}
@@ -176,6 +209,8 @@ def index_documents(
     *,
     collection: str | None = None,
     settings: Settings | None = None,
+    project_id: str | None = None,
+    source_id: str | None = None,
 ) -> IndexManifest:
     """Persist documents into the ColBERT (or fallback) index."""
     settings = settings or get_settings()
@@ -193,12 +228,21 @@ def index_documents(
                 snippet=doc.text[:500],
                 relevance=0.5,
             )
+            entry_project = doc.metadata.project_id or project_id
+            entry_source = doc.metadata.source_id or source_id
             # v29 B-3: doc_id 唯一性 —— 直接覆盖会导致同名文档静默丢失。
-            # 已存在且内容不同时追加后缀保证唯一。
+            # 已存在且内容不同时追加后缀保证唯一。KB26-02: 内容相同但
+            # 项目/来源维度不同同样不得覆盖（否则后写者改写先写者的
+            # 可见范围），按独立条目追加后缀。
             doc_id = doc.doc_id
             if doc_id in registry:
                 existing = registry[doc_id]
-                if existing.snippet != ev.snippet or existing.title != ev.title:
+                if (
+                    existing.evidence.snippet != ev.snippet
+                    or existing.evidence.title != ev.title
+                    or existing.project_id != entry_project
+                    or existing.source_id != entry_source
+                ):
                     n = 2
                     while f"{doc_id}#{n}" in registry:
                         n += 1
@@ -208,7 +252,9 @@ def index_documents(
                         doc.doc_id,
                         doc_id,
                     )
-            registry[doc_id] = ev
+            registry[doc_id] = _RegistryEntry(
+                evidence=ev, project_id=entry_project, source_id=entry_source
+            )
 
         backend = active_backend(settings)
         if backend == "colbert":
@@ -256,12 +302,101 @@ def index_evidence(
     *,
     collection: str | None = None,
     settings: Settings | None = None,
+    project_id: str | None = None,
+    source_id: str | None = None,
 ) -> int:
+    """Index evidence under a project scope (KB26-02).
+
+    ``project_id=None`` means global corpus — callers indexing
+    project-private material must pass the project, otherwise the
+    snippet becomes visible to every project's search.
+    """
     if not evidence:
         return 0
     docs = [_evidence_to_document(ev) for ev in evidence]
-    manifest = index_documents(docs, collection=collection, settings=settings)
+    manifest = index_documents(
+        docs,
+        collection=collection,
+        settings=settings,
+        project_id=project_id,
+        source_id=source_id,
+    )
     return manifest.doc_count
+
+
+def remove_for_source(
+    source_id: str,
+    *,
+    identifiers: list[str] | None = None,
+    project_id: str | None = None,
+    collection: str | None = None,
+    settings: Settings | None = None,
+) -> int:
+    """Drop registry entries belonging to a deleted/archived source.
+
+    Primary key is the stamped ``source_id``. Entries indexed before
+    source stamping existed are matched by evidence identifier, but
+    only within the same project scope, so deleting one project's
+    ``paper.pdf`` cannot purge another project's same-named entry.
+    Returns the number of entries removed. Never raises.
+    """
+    sid = (source_id or "").strip()
+    if not sid and not identifiers:
+        return 0
+    settings = settings or get_settings()
+    collection = collection or settings.colbert_collection
+    idents = {str(i).strip() for i in (identifiers or []) if str(i).strip()}
+    try:
+        with _LOCK:
+            registry = _load_registry(settings, collection)
+            kept = {
+                k: entry
+                for k, entry in registry.items()
+                if not (
+                    entry.source_id == sid
+                    or (
+                        entry.source_id is None
+                        and entry.project_id == project_id
+                        and entry.evidence.identifier in idents
+                    )
+                )
+            }
+            removed = len(registry) - len(kept)
+            if removed:
+                _save_registry(settings, collection, kept)
+            return removed
+    except Exception as exc:  # noqa: BLE001 — cleanup must not break delete
+        logger.warning("colbert remove_for_source failed for %s: %s", sid, exc)
+        return 0
+
+
+def restamp_source_project(
+    source_id: str,
+    project_id: str | None,
+    *,
+    collection: str | None = None,
+    settings: Settings | None = None,
+) -> int:
+    """Move a source's registry entries to a new project scope."""
+    sid = (source_id or "").strip()
+    if not sid:
+        return 0
+    settings = settings or get_settings()
+    collection = collection or settings.colbert_collection
+    try:
+        with _LOCK:
+            registry = _load_registry(settings, collection)
+            changed = 0
+            for entry in registry.values():
+                if entry.source_id == sid and entry.project_id != project_id:
+                    entry.project_id = project_id
+                    changed += 1
+            if changed:
+                _save_registry(settings, collection, registry)
+            return changed
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("colbert restamp failed for %s: %s", sid, exc)
+        return 0
 
 
 def _registry_fingerprint(settings: Settings, collection: str, registry: dict) -> tuple:
@@ -327,8 +462,16 @@ def search(
     collection: str | None = None,
     source_types: list[str] | None = None,
     settings: Settings | None = None,
+    project_id: str | None = None,
+    include_global: bool = True,
 ) -> list[ColbertSearchHit]:
-    """Search the knowledge index; returns ranked hits with scores."""
+    """Search the knowledge index; returns ranked hits with scores.
+
+    KB26-02 project scope: with ``project_id`` the visible set is that
+    project's entries plus (when ``include_global``) global entries;
+    without it only global entries are visible — an unscoped search
+    must never surface another project's indexed snippets.
+    """
     settings = settings or get_settings()
     collection = collection or settings.colbert_collection
     # v29 B-11: k 钳制 —— API 层有 le=1000 保护，但直接调用 search() 时无上限，
@@ -345,10 +488,24 @@ def search(
         logger.debug("Empty registry for collection %s", collection)
         return []
 
-    filtered: list[Evidence] = list(registry.values())
+    scoped = {
+        doc_id: entry
+        for doc_id, entry in registry.items()
+        if entry.project_id == project_id
+        or (include_global and entry.project_id is None)
+    } if project_id else {
+        doc_id: entry
+        for doc_id, entry in registry.items()
+        if entry.project_id is None
+    }
     if source_types:
         allowed = set(source_types)
-        filtered = [ev for ev in filtered if _infer_source_type(ev) in allowed]
+        scoped = {
+            doc_id: entry
+            for doc_id, entry in scoped.items()
+            if _infer_source_type(entry.evidence) in allowed
+        }
+    filtered: list[Evidence] = [entry.evidence for entry in scoped.values()]
 
     backend = active_backend(settings)
     hits: list[ColbertSearchHit] = []
@@ -361,17 +518,16 @@ def search(
                 doc_id = str(item.get("document_id") or item.get("doc_id") or rank)
                 content = str(item.get("content") or item.get("text") or "")
                 score = float(item.get("score", max(0.0, 1.0 - rank * 0.05)))
-                ev = registry.get(doc_id)
-                if ev is None:
-                    ev = Evidence(
-                        source="colbert",
-                        identifier=doc_id,
-                        title=content[:80],
-                        snippet=content[:500],
-                        relevance=min(1.0, max(0.0, score)),
-                    )
-                else:
-                    ev = ev.model_copy(update={"relevance": min(1.0, max(0.0, score))})
+                # KB26-02: 真 ColBERT 索引无项目维度且删源不删索引，
+                # 命中必须回查过滤后的 registry——查不到（已删/跨项目/
+                # source_type 不符）直接丢弃，绝不用索引 content 合成
+                # Evidence 让已删文档「复活」。
+                entry = scoped.get(doc_id)
+                if entry is None:
+                    continue
+                ev = entry.evidence.model_copy(
+                    update={"relevance": min(1.0, max(0.0, score))}
+                )
                 hits.append(
                     ColbertSearchHit(
                         doc_id=doc_id,
@@ -387,7 +543,10 @@ def search(
 
     store = _get_cached_store(
         settings, collection, filtered,
-        source_types_key=",".join(sorted(source_types)) if source_types else "",
+        source_types_key=(
+            ",".join(sorted(source_types)) if source_types else ""
+        )
+        + f"|proj={project_id or ''}|global={int(include_global)}",
     )
     # v29 B-2: 用真实 hybrid 分数而非合成排名分。
     # 此前 score = max(0.1, 1.0 - i*0.08) 与内容无关，导致下游

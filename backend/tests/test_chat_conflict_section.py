@@ -60,12 +60,17 @@ def test_no_conflict_no_section():
 def test_conflict_section_disabled_by_flag():
     s = get_settings()
     s.chat_conflict_section_enabled = False
+    # 同上：加 supported 使冲突为少数，避免拒答替换答案掩盖开关效果。
     verified = [
         VerifiedClaim(text="pH 应控制在 4", verdict=ClaimVerdict.conflicting,
                       evidence_indices=[0], reason="x"),
+        VerifiedClaim(text="槽液温度 50 度", verdict=ClaimVerdict.supported,
+                      evidence_indices=[0], reason="x"),
     ]
-    answer = "pH 应控制在 4[^1]。"
-    gated, _, _, _notices = _apply_answer_gates("q", answer, [_ev()], [], verified, s)
+    answer = "pH 应控制在 4[^1]，槽液温度 50 度[^1]。"
+    gated, _, abstained, _notices = _apply_answer_gates(
+        "q", answer, [_ev()], [], verified, s)
+    assert abstained is False
     assert "证据冲突" not in gated
 
 
@@ -83,11 +88,16 @@ def test_conflict_section_maps_filtered_to_full_indices():
     """
     s = get_settings()
     citations = [_wiki_ev(), _ev("rawA"), _ev("rawB")]
+    # 审核批 1（05-chat #1）：conflicting 计入拒答分子，单条 conflicting
+    # （1/1）会拒答并替换答案；加一条 supported 使冲突为少数（1/2 不
+    # 大于阈值），本测试只验冲突段的引用序号映射。
     verified = [
         VerifiedClaim(text="pH 应控制在 4", verdict=ClaimVerdict.conflicting,
                       evidence_indices=[1, 2], reason="x"),
+        VerifiedClaim(text="槽液温度 50 度", verdict=ClaimVerdict.supported,
+                      evidence_indices=[1], reason="x"),
     ]
-    answer = "pH 应控制在 4[^2][^3]。"
+    answer = "pH 应控制在 4[^2][^3]，槽液温度 50 度[^2]。"
     gated, _, abstained, _ = _apply_answer_gates(
         "q", answer, citations, [], verified, s)
     assert abstained is False

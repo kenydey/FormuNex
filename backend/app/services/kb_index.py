@@ -2131,7 +2131,9 @@ def product_hints(materials: list) -> list[str]:
         return degrade_return(logger, exc, "kb product hints failed", [])
 
 
-def doe_parameter_hints(factor_names: list[str]) -> list[str]:
+def doe_parameter_hints(
+    factor_names: list[str], *, project_id: str | None = None
+) -> list[str]:
     """Literature-envelope notes for DOE factors whose names match KB parameters.
 
     Advisory only — factor bounds are never mutated; the researcher decides."""
@@ -2160,7 +2162,7 @@ def doe_parameter_hints(factor_names: list[str]) -> list[str]:
     try:
         from .wiki.constraints import wiki_doe_hint_lines
 
-        notes.extend(wiki_doe_hint_lines(factor_names))
+        notes.extend(wiki_doe_hint_lines(factor_names, project_id=project_id))
     except Exception:
         pass
     return notes

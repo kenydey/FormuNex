@@ -169,6 +169,8 @@ def test_finalize_binds_and_reports_stats(monkeypatch):
 
 
 # ── POST /api/chat 同步路径 ───────────────────────────────────────────────
+# 审核批 1：insufficient 计入拒答分子后，唯一论断须真 supported 才能验
+# binder plumbing；snippet 含实施例1/表2/第99页使离线核验 figures 齐全。
 
 
 @pytest.fixture(autouse=True)
@@ -191,7 +193,7 @@ def _sources():
             "source": "literature",
             "identifier": "kb:src1#c0",
             "title": "磷酸锌",
-            "snippet": "磷酸锌添加量 3-5 wt% 时涂层附着力提升。",
+            "snippet": "实施例1：磷酸锌添加量 3-5 wt% 时涂层附着力提升，幻觉结论见第99页；表2 硅烷预处理。",
             "relevance": 0.9,
         },
         {
@@ -219,7 +221,7 @@ def test_sync_chat_drops_hallucinated_marker_and_reports_binding(monkeypatch):
                     source="literature",
                     identifier="kb:src1#c0",
                     title="磷酸锌",
-                    snippet="磷酸锌添加量 3-5 wt% 时涂层附着力提升。",
+                    snippet="实施例1：磷酸锌添加量 3-5 wt% 时涂层附着力提升，幻觉结论见第99页；表2 硅烷预处理。",
                     relevance=0.9,
                 ),
                 Evidence(
@@ -262,7 +264,7 @@ def test_sync_chat_clean_answer_unchanged(monkeypatch):
                     source="literature",
                     identifier="kb:src1#c0",
                     title="磷酸锌",
-                    snippet="磷酸锌添加量 3-5 wt% 时涂层附着力提升。",
+                    snippet="实施例1：磷酸锌添加量 3-5 wt% 时涂层附着力提升，幻觉结论见第99页；表2 硅烷预处理。",
                     relevance=0.9,
                 ),
                 Evidence(

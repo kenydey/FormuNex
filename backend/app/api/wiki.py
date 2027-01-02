@@ -436,6 +436,7 @@ class ThemeCompileRequest(BaseModel):
     system_key: str | None = None
     topic: str | None = None
     use_llm: bool = True
+    project_id: str | None = None
 
 
 class DossierEnsureRequest(BaseModel):
@@ -492,6 +493,7 @@ def compile_theme_endpoint(body: ThemeCompileRequest) -> dict:
             system_key=body.system_key,
             topic=body.topic,
             use_llm=body.use_llm,
+            project_id=body.project_id,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

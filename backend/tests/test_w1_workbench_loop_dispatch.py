@@ -61,7 +61,7 @@ def test_non_eager_dispatch_publishes_under_one_id_and_records_it(monkeypatch):
     registered: list = []
     monkeypatch.setattr(
         worker_tasks.task_manager, "register_celery_task",
-        lambda task_id, kind: registered.append((task_id, kind)),
+        lambda task_id, kind, **kw: registered.append((task_id, kind)),
     )
     task_id = workbench_loop._start_loop_task(_requirement(), workbench_campaign_id=900002)
     assert task_id
@@ -83,7 +83,7 @@ def test_eager_dispatch_registers_before_the_thread_starts(monkeypatch):
     registered: list = []
     monkeypatch.setattr(
         worker_tasks.task_manager, "register_celery_task",
-        lambda task_id, kind: registered.append((task_id, kind)),
+        lambda task_id, kind, **kw: registered.append((task_id, kind)),
     )
     task_id = workbench_loop._start_loop_task(_requirement(), workbench_campaign_id=900003)
     assert task_id.startswith("loop-")

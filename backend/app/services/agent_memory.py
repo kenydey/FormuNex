@@ -68,6 +68,11 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"api[_-]?key\s*[:=]\s*\S+",
         r"secret\s*[:=]\s*\S+",
         r"token\s*[:=]\s*\S+",
+        # Audit 05-chat memories item: bearer credentials, PEM private
+        # keys and password-bearing connection strings were not gated.
+        r"bearer\s+[A-Za-z0-9._~+/=-]{8,}",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s/@]+@",
     )
 )
 
@@ -196,6 +201,20 @@ def _normalize(scope: str, scope_id: str | None) -> tuple[str, str]:
     return scope, sid
 
 
+# Audit 05-chat memories item: no size caps existed, so one memory
+# could carry an unbounded payload into every prompt recall.
+MAX_KEY_CHARS = 256
+MAX_VALUE_CHARS = 8000
+
+
+def _check_actor(scope: str, sid: str, actor: str | None) -> None:
+    """User-scope memories are personal: a known actor may only touch
+    their own. ``actor=None`` is the internal/system caller (existing
+    behaviour); the API layer always passes the signed-in owner."""
+    if actor is not None and scope == "user" and actor != sid:
+        raise MemoryRejected("user-scope memory belongs to another user")
+
+
 def _sync_fts(session: Session, memory_id: int, key: str, value: str) -> None:
     session.execute(
         text(f"DELETE FROM {_FTS_TABLE} WHERE memory_id = :mid"),
@@ -232,8 +251,13 @@ def remember(
     """
     try:
         scope, sid = _normalize(scope, scope_id)
+        _check_actor(scope, sid, actor)
         if not key or not key.strip():
             raise ValueError("key must be non-empty")
+        if len(key.strip()) > MAX_KEY_CHARS or len(value or "") > MAX_VALUE_CHARS:
+            raise MemoryRejected(
+                f"memory too large (key <= {MAX_KEY_CHARS}, value <= {MAX_VALUE_CHARS} chars)"
+            )
         _gate_check(key, value or "")
         sf = session_factory or _session_factory()
         ensure_agent_memory(sf)
@@ -302,6 +326,7 @@ def recall(
     *,
     scope: str,
     scope_id: str | None,
+    actor: str | None = None,
     budget_chars: int = 6000,
     limit: int = 20,
     session_factory: sessionmaker[Session] | None = None,
@@ -313,6 +338,7 @@ def recall(
     """
     try:
         scope, sid = _normalize(scope, scope_id)
+        _check_actor(scope, sid, actor)
         match = _match_query(query or "")
         if not match:
             return []
@@ -362,11 +388,13 @@ def forget(
     scope_id: str | None,
     key: str,
     *,
+    actor: str | None = None,
     session_factory: sessionmaker[Session] | None = None,
 ) -> bool:
     """Delete a memory. Returns True if a row was removed (fail-open False)."""
     try:
         scope, sid = _normalize(scope, scope_id)
+        _check_actor(scope, sid, actor)
         sf = session_factory or _session_factory()
         ensure_agent_memory(sf)
         with sf() as session:

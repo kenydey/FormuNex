@@ -58,7 +58,19 @@ def _parse_forbidden(meta: dict[str, Any]) -> list[str]:
     return []
 
 
-def wiki_parameter_bounds(*, limit: int = 200) -> list[dict[str, Any]]:
+def _scoped_pages(store, limit: int, project_id: str | None):
+    """KB26-03: DOE constraints are scope-bound. With a project, its own
+    pages plus global pages apply; without one, only global pages —
+    another project's bounds/forbidden must never tighten this DOE."""
+    pages = store.list_pages(limit=limit, project_id=project_id)
+    if project_id:
+        return pages  # list_pages already returns project OR global
+    return [r for r in pages if not r.project_id]
+
+
+def wiki_parameter_bounds(
+    *, limit: int = 200, project_id: str | None = None
+) -> list[dict[str, Any]]:
     """Flatten bounds from L1 wiki pages. Empty when DOE wiki flag off.
 
     Skips L2 themes / project dossiers and P5 reports even if front-matter is
@@ -70,7 +82,7 @@ def wiki_parameter_bounds(*, limit: int = 200) -> list[dict[str, Any]]:
     store = get_wiki_store()
     out: list[dict[str, Any]] = []
     try:
-        pages = store.list_pages(limit=limit)
+        pages = _scoped_pages(store, limit, project_id)
     except Exception as exc:  # noqa: BLE001
         logger.debug("wiki bounds list failed: %s", exc)
         return []
@@ -96,14 +108,16 @@ def wiki_parameter_bounds(*, limit: int = 200) -> list[dict[str, Any]]:
     return out
 
 
-def wiki_forbidden(*, limit: int = 200) -> list[dict[str, str]]:
+def wiki_forbidden(
+    *, limit: int = 200, project_id: str | None = None
+) -> list[dict[str, str]]:
     settings = get_settings()
     if not settings.wiki_enabled or not settings.wiki_doe_constraints:
         return []
     store = get_wiki_store()
     out: list[dict[str, str]] = []
     try:
-        pages = store.list_pages(limit=limit)
+        pages = _scoped_pages(store, limit, project_id)
     except Exception as exc:  # noqa: BLE001
         logger.debug("wiki forbidden list failed: %s", exc)
         return []
@@ -125,9 +139,11 @@ def wiki_forbidden(*, limit: int = 200) -> list[dict[str, str]]:
     return out
 
 
-def wiki_doe_hint_lines(factor_names: list[str]) -> list[str]:
+def wiki_doe_hint_lines(
+    factor_names: list[str], *, project_id: str | None = None
+) -> list[str]:
     """Advisory notes for build_doe / factor_suggest."""
-    bounds = wiki_parameter_bounds()
+    bounds = wiki_parameter_bounds(project_id=project_id)
     if not bounds:
         return []
     lowered = {n.lower(): n for n in factor_names}
@@ -149,6 +165,6 @@ def wiki_doe_hint_lines(factor_names: list[str]) -> list[str]:
         notes.append(
             f"Wiki 约束 ({b['path']}): {match} / {pname} [{lo}–{hi} {b.get('unit') or ''}]".strip()
         )
-    for f in wiki_forbidden()[:5]:
+    for f in wiki_forbidden(project_id=project_id)[:5]:
         notes.append(f"Wiki 禁区 ({f['path']}): {f['text']}")
     return notes[:12]

@@ -70,7 +70,9 @@ def _entity_display_name(entity_id: str, cache: dict[str, str]) -> str:
     return name
 
 
-def detect_contradictions(entity_id: str) -> KGContradictionResponse:
+def detect_contradictions(
+    entity_id: str, *, project_id: str | None = None
+) -> KGContradictionResponse:
     """Return literature↔measured contradictions for ``entity_id``.
 
     Entities without measured edges return an empty ``contradictions`` list
@@ -81,17 +83,25 @@ def detect_contradictions(entity_id: str) -> KGContradictionResponse:
     store = get_entity_store()
     cache: dict[str, str] = {}
 
-    lit_links = store.get_links_for_entity(
-        entity_id,
-        direction="both",
-        link_types=_LITERATURE_TYPES,
-        limit=200,
+    # KB26-05: scope both edge sets — another project's measured data
+    # must not demote this project's literature edges (or vice versa).
+    lit_links = store.filter_visible_links(
+        store.get_links_for_entity(
+            entity_id,
+            direction="both",
+            link_types=_LITERATURE_TYPES,
+            limit=200,
+        ),
+        project_id=project_id,
     )
-    measured_links = store.get_links_for_entity(
-        entity_id,
-        direction="both",
-        link_types=["measured_performance"],
-        limit=200,
+    measured_links = store.filter_visible_links(
+        store.get_links_for_entity(
+            entity_id,
+            direction="both",
+            link_types=["measured_performance"],
+            limit=200,
+        ),
+        project_id=project_id,
     )
 
     marks: list[KGContradictionMark] = []
@@ -190,9 +200,11 @@ def detect_contradictions(entity_id: str) -> KGContradictionResponse:
     )
 
 
-def detect_contradictions_by_query(q: str) -> KGContradictionResponse:
+def detect_contradictions_by_query(
+    q: str, *, project_id: str | None = None
+) -> KGContradictionResponse:
     """Resolve a free-text query to an entity, then detect contradictions."""
-    resolved = resolve_query(q)
+    resolved = resolve_query(q, project_id=project_id)
     entity_id: str | None = None
     if resolved.chemicals:
         entity_id = resolved.chemicals[0].id
@@ -200,4 +212,4 @@ def detect_contradictions_by_query(q: str) -> KGContradictionResponse:
         entity_id = resolved.trade_products[0].id
     if not entity_id:
         return KGContradictionResponse(entity_id="", contradictions=[])
-    return detect_contradictions(entity_id)
+    return detect_contradictions(entity_id, project_id=project_id)

@@ -132,6 +132,7 @@ def save_chat_draft(
         source_ids=sids,
         flags=["unreviewed", "draft"],
         replace_source_ids=True,
+        project_id=pid,
     )
     return {
         "ok": True,

@@ -320,7 +320,10 @@ def recommend_formulations(body: RecommendFormulationsRequest) -> RecommendFormu
 
     insights: list[dict] = []
     if body.relation_insight:
-        insights = _relation_insights(aligned, settings)
+        insights = _relation_insights(
+            aligned, settings,
+            project_id=(body.requirement.project_id or None),
+        )
 
     # C-8: register this round as not-yet-adopted (adopt_rate denominator).
     # Best-effort — telemetry must never break the recommendation path.
@@ -447,7 +450,9 @@ def adopt_recommendation(recommend_id: str, body: AdoptRecommendationBody) -> di
     }
 
 
-def _relation_insights(formulas: list, settings) -> list[dict]:
+def _relation_insights(
+    formulas: list, settings, *, project_id: str | None = None
+) -> list[dict]:
     """候选配方成分 → 实体 → 替代品/关系洞察（relation_insight 按需）。
 
     只对候选成分解析出的实体做关系查询，不做全库关系提取 —— token 开销
@@ -473,13 +478,13 @@ def _relation_insights(formulas: list, settings) -> list[dict]:
                 continue
             seen.add(key)
             try:
-                resolved = resolve_query(key, settings=settings)
+                resolved = resolve_query(key, settings=settings, project_id=project_id)
             except Exception:
                 continue
             for eid in (resolved.expanded_entity_ids or [])[:3]:
                 try:
-                    subs = discover_substitutes(eid, limit=5)
-                    rels = get_entity_relations(eid, limit=8)
+                    subs = discover_substitutes(eid, limit=5, project_id=project_id)
+                    rels = get_entity_relations(eid, limit=8, project_id=project_id)
                 except Exception:
                     continue
                 sub_names = [c.entity_name for c in (subs.substitutes or []) if c.entity_name]
@@ -723,6 +728,10 @@ def save_formulation_version(body: SaveVersionRequest) -> VersionView:
             created_by=body.created_by,
             project_id=body.project_id,
         )
+    except ValueError as exc:
+        # Audit F1 / P3-C18: unknown parent, lineage/parent mismatch and
+        # cross-project lineage appends are caller errors, not 500s.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         log.exception("save formulation version failed")
         raise HTTPException(status_code=500, detail="配方版本保存失败") from exc

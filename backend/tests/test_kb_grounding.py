@@ -180,7 +180,7 @@ def test_build_doe_appends_kb_hints(monkeypatch, stores):
 
     monkeypatch.setattr(
         "app.services.kb_index.doe_parameter_hints",
-        lambda names: [f"知识库文献范围：{names[0]} ≈ 1–2 %（1 个来源）"] if names else [],
+        lambda names, project_id=None: [f"知识库文献范围：{names[0]} ≈ 1–2 %（1 个来源）"] if names else [],
     )
     req = Requirement(domain="anticorrosion_coating", description="环氧防腐底漆")
     plan = build_doe(req)
@@ -190,7 +190,7 @@ def test_build_doe_appends_kb_hints(monkeypatch, stores):
 def test_build_doe_unchanged_without_kb_hints(monkeypatch, stores):
     from app.pipeline.workflow import build_doe
 
-    monkeypatch.setattr("app.services.kb_index.doe_parameter_hints", lambda names: [])
+    monkeypatch.setattr("app.services.kb_index.doe_parameter_hints", lambda names, project_id=None: [])
     req = Requirement(domain="anticorrosion_coating", description="环氧防腐底漆")
     plan = build_doe(req)
     assert "知识库文献范围" not in (plan.notes or "")
@@ -220,7 +220,7 @@ def test_resolve_grounded_evidence_fuses_hybrid(monkeypatch, stores):
 
     monkeypatch.setattr(
         "app.services.colbert_store.search",
-        lambda q, k=8, settings=None: [_Hit(colbert_ev)],
+        lambda q, k=8, settings=None, project_id=None: [_Hit(colbert_ev)],
     )
     monkeypatch.setattr(
         "app.services.colbert_store.index_evidence",
@@ -262,7 +262,7 @@ def test_resolve_grounded_evidence_topk_zero_skips_hybrid(monkeypatch, stores):
 
     monkeypatch.setattr(
         "app.services.colbert_store.search",
-        lambda q, k=8, settings=None: [
+        lambda q, k=8, settings=None, project_id=None: [
             _Hit(
                 Evidence(
                     source="literature",

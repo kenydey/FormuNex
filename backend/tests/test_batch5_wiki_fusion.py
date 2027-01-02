@@ -149,7 +149,7 @@ def test_kg_retrieve_switch_off_no_wikilink(wiki_env, monkeypatch):
     monkeypatch.setattr(
         retrieval_mod,
         "resolve_query",
-        lambda q, settings=None: EntityResolveResponse(
+        lambda q, settings=None, project_id=None: EntityResolveResponse(
             query=q, mode="semantic", expanded_entity_ids=[]
         ),
     )
@@ -173,7 +173,7 @@ def test_kg_retrieve_switch_on_expands_wikilink(wiki_env, monkeypatch):
     monkeypatch.setattr(
         retrieval_mod,
         "resolve_query",
-        lambda q, settings=None: EntityResolveResponse(
+        lambda q, settings=None, project_id=None: EntityResolveResponse(
             query=q, mode="semantic", expanded_entity_ids=[]
         ),
     )

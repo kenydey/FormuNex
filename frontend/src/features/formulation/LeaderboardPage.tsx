@@ -14,7 +14,7 @@ import { useSession } from "@/app/session";
 import { useOpenInEditor } from "./adopt";
 import { FormulaCard } from "./FormulaCard";
 import { RelationInsightsBanner } from "./RelationInsights";
-import { leaderboardToCsv, OBJECTIVE_METRIC, paretoFront, shiftAfterRemove, warningActions } from "./logic";
+import { branchHead, leaderboardToCsv, OBJECTIVE_METRIC, paretoFront, shiftAfterRemove, warningActions } from "./logic";
 import type { Formulation, Ingredient } from "./types";
 import { useResearchTask } from "./useTask";
 import { groundingSources, useWorkspace } from "./workspace";
@@ -24,7 +24,7 @@ type View = "cards" | "table" | "pareto" | "parallel";
 /** Top recommended formulations of the current project (legacy FormulaLeaderboard). */
 export default function LeaderboardPage() {
   const { t } = useTranslation();
-  const { can } = useSession();
+  const { can, me } = useSession();
   const { message } = App.useApp();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -55,10 +55,12 @@ export default function LeaderboardPage() {
     const form = draft[idx];
     setSaveIdx(idx);
     try {
-      const hits = await fx.findLineages(form.name, form.domain, 1);
+      // Audit F1: scope the name+domain lineage match to this project,
+      // parent onto the branch head, and record the real author.
+      const hits = await fx.findLineages(form.name, form.domain, 1, projectId);
       const lin = hits[0];
-      await fx.saveVersion({ formulation: form, lineage_id: lin?.lineage_id ?? null, parent_version_id: lin?.versions.at(-1)?.id ?? null,
-        change_summary: t("formulation.board.doe_summary", "从推荐列表保存为 DOE 基准配方"), created_by: "ui", project_id: projectId });
+      await fx.saveVersion({ formulation: form, lineage_id: lin?.lineage_id ?? null, parent_version_id: branchHead(lin?.versions ?? [])?.id ?? null,
+        change_summary: t("formulation.board.doe_summary", "从推荐列表保存为 DOE 基准配方"), created_by: me?.username ?? "", project_id: projectId });
       const uid = form.client_uid ?? crypto.randomUUID();
       const forms = draft.map((f, i) => (i === idx ? { ...f, client_uid: uid } : f));
       await patch.mutateAsync({ leaderboard: forms, requirement: { ...requirement!, active_formulation: { ...form, client_uid: uid } } });

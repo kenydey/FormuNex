@@ -29,6 +29,51 @@ def test_unknown_element_raises():
         chemistry.molar_mass("Xx2")
 
 
+def test_molar_mass_elements_beyond_old_34_table():
+    # Audit D-01: Br/I/Ba/Pb/... were missing from ATOMIC_MASS and the
+    # chemformula path was unreachable for multi-token formulas, so whole
+    # classes (brominated flame retardants, BaSO4 filler, lead salts)
+    # failed. Values: IUPAC standard atomic weights.
+    assert chemistry.molar_mass("NaBr") == pytest.approx(102.89, abs=0.05)
+    assert chemistry.molar_mass("BaSO4") == pytest.approx(233.38, abs=0.05)
+    assert chemistry.molar_mass("PbO") == pytest.approx(223.20, abs=0.05)
+    assert chemistry.molar_mass("KI") == pytest.approx(166.00, abs=0.05)
+    assert chemistry.molar_mass("AgNO3") == pytest.approx(169.87, abs=0.05)
+    assert len(chemistry.ATOMIC_MASS) >= 118
+
+
+def test_molar_mass_ionic_charges_do_not_count_as_atoms():
+    # Audit D-02.
+    assert chemistry.molar_mass("Ca2+") == pytest.approx(40.078, abs=0.01)
+    assert chemistry.molar_mass("Fe3+") == pytest.approx(55.845, abs=0.01)
+    assert chemistry.molar_mass("SO42-") == pytest.approx(96.06, abs=0.05)
+    assert chemistry.molar_mass("NH4+") == pytest.approx(18.04, abs=0.05)
+    assert chemistry.molar_mass("SO4^2-") == pytest.approx(96.06, abs=0.05)
+
+
+@pytest.mark.parametrize(
+    "bad", [")H", "H0", "()", "(H2O)0", "", "H2O)", "(H2O", "2H2O", "CuSO4·0H2O"]
+)
+def test_malformed_formula_raises_value_error_not_index_error(bad):
+    # Audit D-03: ")H" raised IndexError through sanitize/validate;
+    # "H0"/"()" were accepted with molar mass 0.0.
+    with pytest.raises(ValueError):
+        chemistry.molar_mass(bad)
+    assert chemistry.sanitize_formula(bad) is None
+
+
+def test_validate_formulation_malformed_formula_warns_not_raises():
+    form = Formulation(
+        name="t",
+        domain=ProductDomain.anticorrosion_coating,
+        ingredients=[
+            Ingredient(name="x", role="pigment", formula=")H", weight_pct=100.0)
+        ],
+    )
+    warnings = chemistry.validate_formulation(form)
+    assert any("unparseable" in w for w in warnings), warnings
+
+
 def test_baseline_formulations_close_to_100pct():
     for domain in ProductDomain:
         form = knowledge.baseline_formulation(Requirement(domain=domain))
