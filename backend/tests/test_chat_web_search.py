@@ -149,15 +149,27 @@ def test_augment_empty_and_failure_degrade(monkeypatch):
 
 
 def test_augment_timeout_degrades(monkeypatch):
+    import threading
+
+    release = threading.Event()
+
     def slow(q, limit=5):
-        time.sleep(1.0)
+        release.wait(timeout=2.0)
         return [_web()]
 
     monkeypatch.setattr("app.services.literature.search_internet", slow)
-    sources, meta = cws.augment_with_web(
-        "q", [], settings=_settings(chat_web_search_timeout_sec=0.1)
-    )
+    t0 = time.monotonic()
+    try:
+        sources, meta = cws.augment_with_web(
+            "q", [], settings=_settings(chat_web_search_timeout_sec=0.1)
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
     assert sources == [] and meta["degraded_reason"] == "timeout"
+    # 审核批1#22：超时须真返回，不能被 executor shutdown(wait=True) 抵消
+    # 到 provider 结束（旧实现此处耗时≈2s）。
+    assert elapsed < 1.0
 
 
 def test_augment_undated_notice_says_unknown(monkeypatch):

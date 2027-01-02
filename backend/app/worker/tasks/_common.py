@@ -14,7 +14,11 @@ from ...services._fsutil import read_text_with_retry
 from ...services.errors import degrade_return
 from ...services.errors import log_handled_exception
 from ..celery_app import celery_app
+from ..task_kinds import KINDS
+from ..task_kinds import kind_for_operation
 from ..task_progress import TaskProgressStatus
+from ..task_progress import get_task_meta
+from ..task_progress import persist_result
 from ..task_progress import publish_progress
 from ..task_progress import register_pending
 from pathlib import Path
@@ -85,6 +89,19 @@ class _OutboxTask(celery_app.Task):
     distinguish the two). ``dispatcher.recover_stalled`` replays only rows
     interrupted by a crash, never terminal ones. Never raises: a lost
     completion mark must not turn a finished task into a failed one.
+
+    Audit W-P1-1: ``__call__`` also owns the terminal-state fallback.
+    Terminal writes used to rely on every task body remembering to call
+    ``_persist_terminal``; the four that forgot (wiki_compile,
+    toc_summaries, pubchem_enrich, kg_relations_rebuild) stayed ``pending``
+    until the 24h reaper re-judged even successful runs as failed. Now a
+    body that returns or raises without a terminal snapshot gets one here
+    (completed / failed), while a body that already wrote one — or a task
+    the user cancelled — is never overwritten, and a retry that is still
+    pending (``Retry`` / ``Ignore``) writes nothing. Tasks without an
+    outbox row (wiki_compile) use this base too, with an empty
+    ``outbox_operation``: heartbeat and row-closing stay no-ops for them,
+    the terminal fallback still applies.
     """
 
     outbox_operation: str = ""
@@ -93,18 +110,46 @@ class _OutboxTask(celery_app.Task):
     def _payload_of(args, kwargs):
         return args[0] if args else (kwargs or {}).get("payload")
 
+    def _display_kind(self) -> str:
+        # Display kind (snapshot / 202 body), not the outbox operation:
+        # they differ for the research tasks. task_kinds is the single
+        # taxonomy; fall back to the operation, then the celery short name.
+        for entry in KINDS:
+            if entry.celery_name == self.name:
+                return entry.kind
+        return kind_for_operation(self.outbox_operation) or (self.name or "unknown").rsplit(".", 1)[-1]
+
     def __call__(self, *args, **kwargs):
         # Celery (worker and eager apply alike) enters the task body through __call__.
         # While it runs, keep the outbox row's ``updated_at`` fresh: startup recovery
         # replays only rows nothing has touched for the cutoff, so a job that simply takes
         # longer than the cutoff (loop, whole-library KB ingest) is not run a second time.
-        if not self.outbox_operation:
-            return super().__call__(*args, **kwargs)
-        from ...db.outbox_store import heartbeat
+        from celery.exceptions import Ignore, Retry
 
-        with heartbeat(self.outbox_operation, self._payload_of(args, kwargs),
-                       task_id=getattr(self.request, "id", None)):  # audit P1-2: owner-scoped rows close by id
-            return super().__call__(*args, **kwargs)
+        task_id = getattr(self.request, "id", None)
+        try:
+            if not self.outbox_operation:
+                result = super().__call__(*args, **kwargs)
+            else:
+                from ...db.outbox_store import heartbeat
+
+                with heartbeat(self.outbox_operation, self._payload_of(args, kwargs),
+                               task_id=task_id):  # audit P1-2: owner-scoped rows close by id
+                    result = super().__call__(*args, **kwargs)
+        except (Retry, Ignore):
+            # A retry is still pending (autoretry converts to Retry until
+            # retries are exhausted, when the original exception
+            # propagates instead) or the task was ignored: not terminal.
+            raise
+        except BaseException as exc:
+            _ensure_terminal(
+                task_id, self._display_kind(),
+                {"error": str(exc)}, failed=True,
+                message=str(exc) or type(exc).__name__,
+            )
+            raise
+        _ensure_terminal(task_id, self._display_kind(), result)
+        return result
 
     def _mark_outbox_done(self, args, kwargs, task_id: str | None = None) -> None:
         if not self.outbox_operation:
@@ -168,6 +213,56 @@ def _persist_terminal(
         data=result,
         kind=kind,
     )
+
+
+
+_TERMINAL_STATES = (TaskState.completed, TaskState.failed, TaskState.cancelled)
+
+
+
+def _ensure_terminal(
+    task_id: str | None,
+    kind: str,
+    result: Any = None,
+    *,
+    failed: bool = False,
+    message: str = "",
+) -> bool:
+    """Write the terminal snapshot unless one already exists (W-P1-1).
+
+    The guarded counterpart of ``_persist_terminal``: task bodies and the
+    ``_OutboxTask.__call__`` fallback both end here, so a body that wrote
+    its own terminal state keeps it verbatim, and a user-cancelled task is
+    never flipped back to completed/failed by a late finish. A terminal
+    progress meta without a snapshot (body died between ``persist_result``
+    and ``_persist_terminal``) is aligned to the meta's verdict instead of
+    the caller's. Never raises — a lost terminal mark must not turn a
+    finished task into a failed one, nor mask the original exception.
+    Returns True when this call wrote the terminal state.
+    """
+    if not task_id or not _TASK_ID_RE.fullmatch(task_id):
+        return False
+    try:
+        existing = load_persisted_task(task_id)
+        if existing is not None and existing.state in _TERMINAL_STATES:
+            return False
+        meta_status = (get_task_meta(task_id) or {}).get("status")
+        if meta_status == "CANCELLED":
+            return False
+        if meta_status in ("COMPLETED", "FAILED"):
+            failed = meta_status == "FAILED"
+        if not isinstance(result, dict):
+            result = {"result": result} if result is not None else None
+        try:
+            json.dumps(result, ensure_ascii=False)
+        except (TypeError, ValueError):
+            result = {"result": str(result)}
+        persist_result(task_id, result, failed=failed, message=message or None)
+        _persist_terminal(task_id, kind, result, failed=failed, message=message)
+        return True
+    except Exception as exc:  # noqa: BLE001 - fallback must never mask the task outcome
+        log_handled_exception(logger, exc, "terminal-state fallback failed")
+        return False
 
 
 
