@@ -8,8 +8,8 @@ callers never branch on which engine is active.
 from __future__ import annotations
 
 import logging
-from ..services.errors import log_handled_exception
 import re
+from functools import lru_cache
 
 from .schemas import Formulation
 
@@ -72,19 +72,48 @@ def normalize_role(role: str) -> str:
     return r
 
 
-# Standard atomic weights (g/mol), IUPAC abridged — enough for common
-# coating / surface-treatment raw materials.
+# Standard atomic weights (g/mol): IUPAC Commission on Isotopic Abundances
+# and Atomic Weights 2023 table (values as tabulated in the chemformula
+# package's elements.py, sourced from https://iupac.qmul.ac.uk/AtWt/;
+# radioactive elements quote the longest-lived isotope mass number).
+# D/T are hydrogen isotopes (AME2020, via the same source). The full table
+# is inlined so the fallback parser (hydrates/charges/D-T/malformed input)
+# does not silently fail on Br/I/Ba/Pb/... the way the old table did
+# (audit D-01: the old 34-element table failed 15.7% of common_chemicals).
 ATOMIC_MASS: dict[str, float] = {
-    "H": 1.008, "He": 4.003, "Li": 6.94, "Be": 9.012, "B": 10.81, "C": 12.011,
-    "N": 14.007, "O": 15.999, "F": 18.998, "Ne": 20.180, "Na": 22.990,
-    "Mg": 24.305, "Al": 26.982, "Si": 28.085, "P": 30.974, "S": 32.06,
-    "Cl": 35.45, "Ar": 39.948, "K": 39.098, "Ca": 40.078, "Ti": 47.867,
-    "V": 50.942, "Cr": 51.996, "Mn": 54.938, "Fe": 55.845, "Co": 58.933,
-    "Ni": 58.693, "Cu": 63.546, "Zn": 65.38, "Zr": 91.224, "Mo": 95.95,
-    "Sn": 118.71, "Ce": 140.116,
+    "H": 1.008, "He": 4.002602, "Li": 6.94, "Be": 9.0121831, "B": 10.81, "C": 12.011,
+    "N": 14.007, "O": 15.999, "F": 18.998403162, "Ne": 20.1797, "Na": 22.98976928, "Mg": 24.305,
+    "Al": 26.9815384, "Si": 28.085, "P": 30.973761998, "S": 32.06, "Cl": 35.45, "Ar": 39.95,
+    "K": 39.0983, "Ca": 40.078, "Sc": 44.955907, "Ti": 47.867, "V": 50.9415, "Cr": 51.9961,
+    "Mn": 54.938043, "Fe": 55.845, "Co": 58.933194, "Ni": 58.6934, "Cu": 63.546, "Zn": 65.38,
+    "Ga": 69.723, "Ge": 72.63, "As": 74.921595, "Se": 78.971, "Br": 79.904, "Kr": 83.798,
+    "Rb": 85.4678, "Sr": 87.62, "Y": 88.905838, "Zr": 91.222, "Nb": 92.90637, "Mo": 95.95,
+    "Tc": 97.0, "Ru": 101.07, "Rh": 102.90549, "Pd": 106.42, "Ag": 107.8682, "Cd": 112.414,
+    "In": 114.818, "Sn": 118.71, "Sb": 121.76, "Te": 127.6, "I": 126.90447, "Xe": 131.293,
+    "Cs": 132.90545196, "Ba": 137.327, "La": 138.90547, "Ce": 140.116, "Pr": 140.90766, "Nd": 144.242,
+    "Pm": 145.0, "Sm": 150.36, "Eu": 151.964, "Gd": 157.249, "Tb": 158.925354, "Dy": 162.5,
+    "Ho": 164.930329, "Er": 167.259, "Tm": 168.934219, "Yb": 173.045, "Lu": 174.96669, "Hf": 178.486,
+    "Ta": 180.94788, "W": 183.84, "Re": 186.207, "Os": 190.23, "Ir": 192.217, "Pt": 195.084,
+    "Au": 196.96657, "Hg": 200.592, "Tl": 204.38, "Pb": 207.2, "Bi": 208.9804, "Po": 209.0,
+    "At": 210.0, "Rn": 222.0, "Fr": 223.0, "Ra": 226.0, "Ac": 227.0, "Th": 232.0377,
+    "Pa": 231.03588, "U": 238.02891, "Np": 237.0, "Pu": 244.0, "Am": 243.0, "Cm": 247.0,
+    "Bk": 247.0, "Cf": 251.0, "Es": 252.0, "Fm": 257.0, "Md": 258.0, "No": 259.0,
+    "Lr": 262.0, "Rf": 267.0, "Db": 270.0, "Sg": 269.0, "Bh": 270.0, "Hs": 270.0,
+    "Mt": 278.0, "Ds": 281.0, "Rg": 281.0, "Cn": 285.0, "Nh": 286.0, "Fl": 289.0,
+    "Mc": 289.0, "Lv": 293.0, "Ts": 293.0, "Og": 294.0, "D": 2.01410177784, "T": 3.01604928132,
 }
 
 _TOKEN = re.compile(r"([A-Z][a-z]?)(\d*)|(\()|(\))(\d*)")
+# A formula chemformula can be trusted with: element symbols, counts and
+# parentheses only, starting with an element or "(" (a leading coefficient
+# like "2H2O" is silently dropped by chemformula, and hydrates/charges/
+# alloy ranges make it raise or return 0 — those go to the fallback).
+_WELL_FORMED = re.compile(r"(?:[A-Z][a-z]?\d*|\(|\)\d*)+")
+# Single-letter element symbols, excluding the D/T isotope labels: "PT"
+# cannot mean P+T, so the caps fix may titlecase it to Pt.
+_SINGLE_LETTER_ELEMENTS = frozenset(
+    sym for sym in ATOMIC_MASS if len(sym) == 1
+) - {"D", "T"}
 _HYDRATE_SPLIT = re.compile(r"[·•・.]")
 _HYDRATE_COEFF = re.compile(r"^(\d+)(?=[A-Z(])")
 
@@ -100,12 +129,17 @@ def _parse_hydrate(formula: str) -> float:
     for part in _HYDRATE_SPLIT.split(formula):
         part = part.strip()
         if not part:
-            continue
+            raise ValueError(f"Empty hydrate component in {formula!r}")
         m = _HYDRATE_COEFF.match(part)
         if m:
-            total += int(m.group(1)) * _parse_mass(part[m.end():])
+            coeff = int(m.group(1))
+            if coeff == 0:
+                raise ValueError(f"Zero hydrate coefficient in {formula!r}")
+            total += coeff * _parse_mass(part[m.end():])
         else:
             total += _parse_mass(part)
+    if total <= 0:
+        raise ValueError(f"Non-positive molar mass for {formula!r}")
     return round(total, 4)
 
 
@@ -127,7 +161,7 @@ def canonical_formula(formula: str) -> str | None:
         return None
 
 
-_FORMULA_BAD_CHARS = re.compile(r"[^A-Za-z0-9()+\-.·•]")
+_FORMULA_BAD_CHARS = re.compile(r"[^A-Za-z0-9()+\-.·•^]")
 
 
 def _fix_caps_element(m: re.Match[str]) -> str:
@@ -139,7 +173,7 @@ def _fix_caps_element(m: re.Match[str]) -> str:
     """
     tok = m.group(0)
     titled = tok[0] + tok[1].lower()
-    if titled in ATOMIC_MASS and not all(c in ATOMIC_MASS for c in tok):
+    if titled in ATOMIC_MASS and not all(c in _SINGLE_LETTER_ELEMENTS for c in tok):
         return titled
     return tok
 
@@ -156,6 +190,46 @@ def _fix_lower_element(m: re.Match[str]) -> str:
     return m.group(0).upper()
 
 
+def _strip_charge(s: str) -> str:
+    """Remove a trailing ionic charge, keeping subscript counts (audit D-02).
+
+    The old ``re.sub(r"[+-]\\d*$", "", s)`` turned ``Ca2+`` into ``Ca2``
+    (2x mass) and ``SO42-`` into ``SO42`` (7.3x). Plain-text charges are
+    ambiguous, so the rules are, in order:
+
+    - caret notation is explicit: ``SO4^2-``/``Ca^2+`` → drop ``^…``;
+    - repeated signs carry no digit: ``Ca++``/``SO4--`` → drop the signs;
+    - sign-then-digit: ``Fe+3`` → ``Fe``;
+    - digits-then-sign after a bracket or a lone element symbol are the
+      charge magnitude: ``Ca2+`` → ``Ca``, ``Fe3+`` → ``Fe``,
+      ``(SO4)2-`` → ``(SO4)``;
+    - two or more digits after a multi-element head: the last digit is
+      the charge, the rest is the subscript: ``SO42-`` → ``SO4``,
+      ``CO32-`` → ``CO3``, ``Cr2O72-`` → ``Cr2O7``;
+    - a single digit after a multi-element head is the subscript and the
+      charge is implicit: ``NH4+`` → ``NH4``, ``NO3-`` → ``NO3``;
+    - a bare sign: ``Cl-`` → ``Cl``, ``OH-`` → ``OH``.
+    """
+    m = re.search(r"\^(?:\d*[+-]|[+-]\d*)$", s)
+    if m:
+        return s[: m.start()]
+    if re.search(r"([+-])\1+$", s):
+        return re.sub(r"[+-]+$", "", s)
+    m = re.search(r"[+-]\d+$", s)
+    if m:
+        return s[: m.start()]
+    m = re.search(r"(\d+)([+-])$", s)
+    if not m:
+        return re.sub(r"[+-]$", "", s)
+    digits = m.group(1)
+    head = s[: m.start()]
+    if head.endswith((")", "]")) or re.fullmatch(r"[A-Z][a-z]?", head):
+        return head
+    if len(digits) >= 2:
+        return head + digits[:-1]
+    return head + digits
+
+
 def sanitize_formula(formula: str | None) -> str | None:
     """Upstream cleaning for raw formula strings (P1-5).
 
@@ -165,7 +239,8 @@ def sanitize_formula(formula: str | None) -> str | None:
     cleaned deterministically — no network (no PubChem on the hot path):
 
     - strip whitespace; reject characters outside the formula charset;
-    - drop charge markers (``Fe3+`` → ``Fe3``);
+    - drop ionic charges without eating subscripts (``Fe3+`` → ``Fe``,
+      ``SO42-`` → ``SO4``, ``NH4+`` → ``NH4``; see :func:`_strip_charge`);
     - fix case-mangled symbols: lowercase runs are uppercased, then
       unambiguous all-caps pairs are titlecased (ZN→Zn, h2o→H2O,
       zn3(po4)2→Zn3(PO4)2). Ambiguous pairs are left as the common
@@ -179,7 +254,7 @@ def sanitize_formula(formula: str | None) -> str | None:
     s = formula.strip().replace(" ", "").replace("•", "·")
     if not s or _FORMULA_BAD_CHARS.search(s):
         return None
-    s = re.sub(r"[+-]\d*$", "", s)  # charge suffix: Fe3+ → Fe3
+    s = _strip_charge(s)
     # Lowercase runs first (zn3(po4)2 → ZN3(PO4)2), then the unambiguous
     # caps rule (ZN→Zn, while PO stays P+O and NO stays N+O).
     s = re.sub(r"(?<![A-Za-z])[a-z]{1,2}", _fix_lower_element, s)
@@ -191,33 +266,48 @@ def sanitize_formula(formula: str | None) -> str | None:
     return s
 
 
+@lru_cache(maxsize=4096)
 def molar_mass(formula: str) -> float:
     """Parse a chemical formula and return its molar mass (g/mol).
 
-    Supports nested parentheses, e.g. ``Zn3(PO4)2`` or ``Mn(H2PO4)2``.
-    Raises ``ValueError`` on an unknown element or malformed string.
-    """
-    if not formula or not _TOKEN.fullmatch(formula):
-        # chemformula chokes on non-stoichiometric strings — alloy ranges
-        # "(Al,Cr)2O3", hydrates "·xH2O", charges "Mg2+" — where an unknown
-        # "element" makes atomic_weight() return False (0), zeroing
-        # formula_weight and raising ZeroDivisionError inside mass_fraction.
-        # Skip it and go straight to the tolerant fallback parser.
-        if _HYDRATE_SPLIT.search(formula):
-            return _parse_hydrate(formula)
-        return _parse_mass(formula)
-    try:
-        import chemformula  # type: ignore
+    Supports nested parentheses (``Zn3(PO4)2``), hydrates
+    (``CuSO4·5H2O``) and ionic charges (``Ca2+``, ``SO42-`` — the charge
+    contributes no mass). Raises ``ValueError`` on an unknown element or a
+    malformed string; never returns 0 for a non-empty formula.
 
-        return float(chemformula.ChemFormula(formula).formula_weight)
-    except ImportError:
-        pass
-    except Exception as exc:
-        log_handled_exception(logger, exc, "chemformula molar mass")
-    return _parse_mass(formula)
+    Well-formed formulas go through chemformula when it is installed
+    (audit D-01: the old gate fullmatched a single-token regex, so every
+    multi-token formula silently bypassed it). Anything chemformula
+    rejects — hydrates, charges, D/T isotopes, malformed strings — falls
+    back to the internal parser over the full IUPAC table, which is also
+    the authority on validity: its ``ValueError`` propagates.
+    """
+    if not formula or not isinstance(formula, str):
+        raise ValueError(f"Empty formula {formula!r}")
+    s = _strip_charge(formula.strip().replace(" ", ""))
+    if not s:
+        raise ValueError(f"Empty formula {formula!r}")
+    if _HYDRATE_SPLIT.search(s):
+        return _parse_hydrate(s)
+    if _WELL_FORMED.fullmatch(s):
+        try:
+            import chemformula  # type: ignore
+
+            weight = float(chemformula.ChemFormula(s).formula_weight)
+            if weight > 0:
+                return weight
+            # chemformula returns 0.0 for e.g. "()" instead of raising;
+            # fall through so the fallback parser rejects it.
+        except ImportError:
+            pass
+        except Exception as exc:  # chemformula raises AssertionError etc.
+            logger.debug("chemformula rejected %r (%s); using fallback", s, exc)
+    return _parse_mass(s)
 
 
 def _parse_mass(formula: str) -> float:
+    if not formula:
+        raise ValueError("Empty formula")
     stack: list[float] = [0.0]
     pos = 0
     for match in _TOKEN.finditer(formula):
@@ -228,16 +318,31 @@ def _parse_mass(formula: str) -> float:
         if element:
             if element not in ATOMIC_MASS:
                 raise ValueError(f"Unknown element {element!r} in {formula!r}")
-            stack[-1] += ATOMIC_MASS[element] * (int(count) if count else 1)
+            n = int(count) if count else 1
+            if n == 0:
+                raise ValueError(f"Zero atom count in {formula!r}")
+            stack[-1] += ATOMIC_MASS[element] * n
         elif open_p:
             stack.append(0.0)
         elif close_p:
+            # Audit D-03: a surplus ")" used to pop the base frame and
+            # raise IndexError, escaping sanitize/validate's ValueError
+            # defence. Malformed input must raise ValueError only.
+            if len(stack) == 1:
+                raise ValueError(f"Unbalanced parentheses in {formula!r}")
             group = stack.pop()
-            stack[-1] += group * (int(group_count) if group_count else 1)
+            if group <= 0:
+                raise ValueError(f"Empty group in {formula!r}")
+            n = int(group_count) if group_count else 1
+            if n == 0:
+                raise ValueError(f"Zero group count in {formula!r}")
+            stack[-1] += group * n
     if pos != len(formula):
         raise ValueError(f"Trailing characters in formula {formula!r}")
     if len(stack) != 1:
         raise ValueError(f"Unbalanced parentheses in formula {formula!r}")
+    if stack[0] <= 0:
+        raise ValueError(f"Non-positive molar mass for {formula!r}")
     return round(stack[0], 4)
 
 
