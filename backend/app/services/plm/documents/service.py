@@ -373,8 +373,11 @@ def _next_version(session: Session, revision_id: str, doc_type: str, lang: str, 
 def _ts_factory_specs(session: Session, revision_id: str, lang: str) -> list[dict]:
     """COA spec fallback (整合方案 §3.4): the latest TS's factory-inspection indicators.
 
-    Order: same-lang TS first, else any lang. Only indicators marked
-    factory-inspection, with at least one limit, become COA specs.
+    Order: same-lang TS first, else any lang. Factory-inspection
+    indicators carrying a limit or a target become COA specs; a
+    target-only indicator is kept visible (PLM-02) and judged NO_DATA
+    by coa_builder — dropping it would let the COA pass without it,
+    and passing it would invent a criterion.
     """
     ts = session.execute(
         select(RegulatoryDocumentRow).where(RegulatoryDocumentRow.revision_id == revision_id,
@@ -385,7 +388,7 @@ def _ts_factory_specs(session: Session, revision_id: str, lang: str) -> list[dic
         return []
     return [{"metric": i["key"], "label": i.get("label") or i["key"], "unit": i.get("unit") or "",
              "method": i.get("test_method") or "", "min": i.get("spec_min"), "max": i.get("spec_max"),
-             "text": None, "comparison": "full"}
+             "text": None, "comparison": "full", "target": i.get("spec_target")}
             for i in (ts.content.get("meta") or {}).get("indicators") or []
             if i.get("is_factory_inspection")
             and (i.get("spec_min") is not None or i.get("spec_max") is not None or i.get("spec_target") is not None)]

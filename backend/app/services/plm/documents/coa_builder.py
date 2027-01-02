@@ -16,6 +16,12 @@ NO_DATA, never a bare-number PASS. A result with no recorded unit
 keeps the legacy contract — it is read in the specification unit
 (QC rows predate mandatory units) — as does a specification with no
 declared unit.
+
+Criterion discipline (PLM-02): a specification with no min, no max
+and no qualitative text has nothing to judge against — a target value
+alone is not a limit (no tolerance is defined for it). Such an item
+is NO_DATA with a warning, never PASS, so it cannot pad a COA into
+an issuable overall PASS.
 """
 from __future__ import annotations
 
@@ -62,6 +68,11 @@ class SpecItem:
     # 注意：必须放在字段列表末尾——位置参数构造 SpecItem(metric, label, unit, method, min, max, ...)
     # 是既有调用约定，中间插入会错位。
     test_method_standard: str = ""
+    # PLM-02: target value carried by derived release_specs / TS indicators.
+    # It is shown for reference but is NOT a judgement limit (see module
+    # docstring); accepting it also stops SpecItem(**derived_spec) crashing
+    # on the unexpected ``target`` key.
+    target: float | None = None
 
 
 @dataclass
@@ -83,9 +94,24 @@ def _judge_detail(spec: SpecItem, result: ResultItem | None) -> tuple[str, str, 
     The warning names why a present result could not be judged (unit
     mismatch), so build_coa can surface it instead of a silent NO_DATA.
     """
+    # PLM-02: no min/max and no qualitative text = no criterion. A target
+    # alone defines no tolerance, so even a result exactly on target (or
+    # an analyst's conforms=True with no stated requirement) is NO_DATA.
+    if spec.min is None and spec.max is None and not (spec.text or "").strip():
+        if result is None or (result.value is None and result.value_text in (None, "")
+                              and result.conforms is None):
+            shown = "—"
+        elif result.value is not None:
+            shown = f"{result.value:g}" + (f" {result.unit}" if result.unit else "")
+        else:
+            shown = result.value_text or ("符合" if result.conforms else "不符合")
+        detail = f"（仅目标值 {spec.target:g}，无 min/max/text）" if spec.target is not None \
+            else "（无 min/max/text）"
+        return "NO_DATA", shown, (
+            f"指标 {spec.label or spec.metric}：规格未设定判定限值{detail}，不能判定（NO_DATA）")
     if result is None or (result.value is None and result.value_text in (None, "") and result.conforms is None):
         return "NO_DATA", "—", None
-    if spec.text is not None and spec.min is None and spec.max is None:
+    if (spec.text or "").strip() and spec.min is None and spec.max is None:
         if result.conforms is None:
             return "NO_DATA", result.value_text or "—", None
         return (("PASS" if result.conforms else "FAIL"),
@@ -124,14 +150,18 @@ def judge(spec: SpecItem, result: ResultItem | None) -> tuple[str, str]:
 
 
 def _requirement(spec: SpecItem, lang: str) -> str:
-    if spec.text is not None and spec.min is None and spec.max is None:
-        return spec.text
+    if (spec.text or "").strip() and spec.min is None and spec.max is None:
+        return spec.text or "—"
     if spec.min is not None and spec.max is not None:
         return f"{spec.min:g} ~ {spec.max:g}"
     if spec.min is not None:
         return f"≥ {spec.min:g}"
     if spec.max is not None:
         return f"≤ {spec.max:g}"
+    if spec.target is not None:
+        # PLM-02: visible as a target, explicitly not a judgement limit.
+        return t(lang, f"{spec.target:g}（目标值，无判定限值）",
+                 f"{spec.target:g} (target only, no judgement limit)")
     return "—"
 
 
