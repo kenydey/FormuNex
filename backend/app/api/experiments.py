@@ -47,6 +47,23 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["experiments"])
 
 
+def _assert_campaign_owner(request: Request, campaign_id: int) -> None:
+    """Owner guard for campaign-scoped reads that had none (audit P1-1
+    parallel paths: quality / row versions / lineage / rounds).
+
+    A missing campaign is not this guard's 404 to raise — each endpoint
+    keeps its existing not-found contract — so only an existing
+    campaign owned by someone else is refused.
+    """
+    from ..middleware.api_auth import assert_owner, request_owner
+
+    try:
+        owner = campaign_owner(campaign_id)
+    except CampaignNotFoundError:
+        return
+    assert_owner(owner, request_owner(request))
+
+
 
 
 class GridRowUpdate(BaseModel):
@@ -478,16 +495,37 @@ class WorkbenchCampaignSummary(BaseModel):
 
 
 @router.get("/experiments/workbench/campaigns", response_model=list[WorkbenchCampaignSummary])
-def list_workbench_campaigns(limit: int = 1000, offset: int = 0) -> list[WorkbenchCampaignSummary]:
-    """All workbench campaigns, newest first, with row counts."""
+def list_workbench_campaigns(request: Request, limit: int = 1000, offset: int = 0) -> list[WorkbenchCampaignSummary]:
+    """Workbench campaigns visible to the caller, newest first.
+
+    Audit P1-1 (2027-01-01): the list had no owner filter at all, so any
+    signed-in user enumerated every campaign. A real owner (JWT login or
+    multi-user token) sees their own campaigns plus legacy owner-less /
+    ``"default"`` rows — the same grandfather rule ``assert_owner``
+    applies on the per-campaign endpoints. The service key / single-user
+    caller (owner ``"default"``) still sees everything.
+    """
     # Stage 3 / SR-027: page cap follows the repo's le=1000 precedent.
     limit = max(0, min(limit, 1000))
     offset = max(0, offset)
+    from sqlalchemy import or_
+
     from ..db.database import default_session_factory
     from ..db.models import Campaign
+    from ..middleware.api_auth import request_owner
 
+    current_owner = request_owner(request)
     with default_session_factory()() as session:
-        rows = session.query(Campaign).order_by(Campaign.id.desc()).limit(limit).offset(offset).all()
+        query = session.query(Campaign)
+        if current_owner != "default":
+            query = query.filter(
+                or_(
+                    Campaign.owner_id.is_(None),
+                    Campaign.owner_id == "default",
+                    Campaign.owner_id == current_owner,
+                )
+            )
+        rows = query.order_by(Campaign.id.desc()).limit(limit).offset(offset).all()
         return [
             WorkbenchCampaignSummary(
                 id=c.id,
@@ -508,10 +546,14 @@ async def create_workbench_campaign(
     request: Request,
 ) -> WorkbenchCampaignResponse:
     """Seed a campaign + pending rows from a generated DOE plan."""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
-    current_owner = get_current_owner(request)
-    # Phase 1 软校验：单 token 恒过，仅记录
+    # Audit P1-1: request_owner resolves the JWT login id (multi-account
+    # semantics); get_current_owner was always "default" for JWT users, so
+    # campaigns
+    # were created owner-less and readable/writable by any signed-in user.
+    # Legacy owner-less rows keep passing assert_owner (grandfather).
+    current_owner = request_owner(request)
     assert_owner(None, current_owner)
     store = get_campaign_store()
     campaign = await store.create_from_plan(
@@ -538,13 +580,13 @@ async def get_workbench_campaign(
     campaign_id: int,
     request: Request,
 ) -> WorkbenchCampaignResponse:
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     rows = await store.list_rows(campaign_id)
     return _campaign_response(campaign, rows)
 
@@ -556,13 +598,13 @@ async def get_bias_trend(
     threshold_rmse: float = Query(default=50.0, description="RMSE 告警阈值"),
 ) -> dict:
     """返回该 campaign 的 prediction_bias 趋势（loop_history 抽取）与阈值告警。"""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     history = campaign.loop_history or []
     trend = []
     alerts: list[str] = []
@@ -593,13 +635,13 @@ async def sync_workbench(
     request: Request,
 ) -> WorkbenchSyncResponse:
     """Batch-update workbench rows from AG Grid edits."""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     _campaign = await store.get_campaign(payload.campaign_id)
     if _campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(_campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(_campaign, "owner_id", None), request_owner(request))
 
     before_rows = await store.list_rows(payload.campaign_id)
     updated, rows = await store.batch_sync(
@@ -608,7 +650,7 @@ async def sync_workbench(
     )
     await run_in_threadpool(
         _record_native_row_versions,
-        payload.campaign_id, before_rows, rows, get_current_owner(request), "workbench_row.update",
+        payload.campaign_id, before_rows, rows, request_owner(request), "workbench_row.update",
     )
     # Best-effort: unknown factor keys → material pending queue / catalog.
     try:
@@ -697,18 +739,18 @@ async def reconcile_workbench(campaign_id: int, request: Request) -> dict:
     Datalab removal batch 3: refs are local now, so there is no external
     item to prune against; the local store reports nothing stale.
     """
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     return await store.reconcile_sample_refs(campaign_id)
 
 
 @router.get("/experiments/workbench/{campaign_id}/quality", response_model=dict)
-async def workbench_quality(campaign_id: int) -> dict:
+async def workbench_quality(campaign_id: int, request: Request) -> dict:
     """Data-quality snapshot for a campaign (read-only, no pruning).
 
     Returns ``{stale_count, stale_refs, errors_count, dropped_total}``:
@@ -721,6 +763,7 @@ async def workbench_quality(campaign_id: int) -> dict:
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
+    _assert_campaign_owner(request, campaign_id)
 
     probe = await store.probe_sample_refs(campaign_id)
     dropped_total = 0
@@ -990,13 +1033,13 @@ async def workbench_attachment_counts(
     request: Request,
 ) -> WorkbenchAttachmentCounts:
     """Attachment count of every row of a campaign in one call (ledger column)."""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     rows = await store.list_rows(campaign_id)
     counts = await run_in_threadpool(_attachment_counts, campaign_id, rows)
     return WorkbenchAttachmentCounts(campaign_id=campaign_id, counts=counts)
@@ -1167,11 +1210,11 @@ async def restore_workbench_row_version(
 
     native = await _native_row_or_404(campaign_id, row_id)
     if native is not None:
-        from ..middleware.api_auth import assert_owner, get_current_owner
+        from ..middleware.api_auth import assert_owner, request_owner
 
         store, current = native
         campaign = await store.get_campaign(campaign_id)
-        assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+        assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
         versions = await run_in_threadpool(_native_row_versions, campaign_id, row_id)
         target = next((v for v in versions if v["id"] == version_id), None)
         if target is None or not target["snapshot"]:
@@ -1188,7 +1231,7 @@ async def restore_workbench_row_version(
         await run_in_threadpool(
             _record_native_row_versions,
             campaign_id, [current], [r for r in rows if r.id == row_id],
-            get_current_owner(request), "workbench_row.restore",
+            request_owner(request), "workbench_row.restore",
         )
         return {"restored": True, "refcode": None, "version_id": version_id}
 
@@ -1204,6 +1247,7 @@ async def restore_workbench_row_version(
 async def workbench_row_versions(
     campaign_id: int,
     row_id: int,
+    request: Request,
     compare_v1: str = Query(default=""),
     compare_v2: str = Query(default=""),
 ) -> dict:
@@ -1214,6 +1258,7 @@ async def workbench_row_versions(
     timestamp, creator}]}``; with ``compare_v1`` + ``compare_v2`` returns the
     snapshot diff between those two version ids under ``diff``.
     """
+    _assert_campaign_owner(request, campaign_id)
     if await _native_row_or_404(campaign_id, row_id) is not None:
         versions = await run_in_threadpool(_native_row_versions, campaign_id, row_id)
         if compare_v1 and compare_v2:
@@ -1379,13 +1424,13 @@ async def update_row_tags(
     request: Request,
 ) -> WorkbenchRowResponse:
     """Set tags on a workbench row (field-only; avoids full-row sync races)."""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     # 只更新 tags 字段，不回写整行 —— 避免覆盖并发编辑的其他字段（A9）
     fresh = await store.set_row_tags(campaign_id, row_id, body.tags)
     if fresh is None:
@@ -1401,13 +1446,13 @@ async def update_row_note(
     request: Request,
 ) -> WorkbenchRowResponse:
     """Set note on a workbench row (field-only; avoids full-row sync races)."""
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
 
     store = get_campaign_store()
     campaign = await store.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    assert_owner(getattr(campaign, "owner_id", None), get_current_owner(request))
+    assert_owner(getattr(campaign, "owner_id", None), request_owner(request))
     fresh = await store.set_row_note(campaign_id, row_id, body.note)
     if fresh is None:
         raise HTTPException(status_code=404, detail="Row not found")
@@ -1420,8 +1465,10 @@ async def update_row_note(
 async def get_row_lineage(
     campaign_id: int,
     row_id: int,
+    request: Request,
 ) -> list[WorkbenchRowResponse]:
     """Walk parent chain for a workbench row."""
+    _assert_campaign_owner(request, campaign_id)
     store = get_campaign_store()
     rows = await store.list_rows(campaign_id)
     match = next((r for r in rows if r.id == row_id), None)
@@ -1438,6 +1485,8 @@ async def get_row_lineage(
         visited.add(key)
         lineage.append(_row_response(current))
         if current.parent_sample_id and current.parent_campaign_id:
+            # The chain can cross into another campaign: same owner rule.
+            _assert_campaign_owner(request, int(current.parent_campaign_id))
             parent_rows = await store.list_rows(current.parent_campaign_id)
             parent = next(
                 (r for r in parent_rows if r.item_id == current.parent_sample_id), None
@@ -1480,7 +1529,7 @@ def _sqlite_search_stmt(q: str):
         + func.coalesce(func.json_extract(je.c.value, "$.note"), "")
     )
     stmt = (
-        select(Campaign.id, Campaign.name, je.c.value)
+        select(Campaign.id, Campaign.name, je.c.value, Campaign.owner_id)
         .select_from(Campaign)
         .join(je, true())
     )
@@ -1500,14 +1549,17 @@ def _pg_search_stmt():
     scan and the filter runs in Python — same results, no PG SQL dialect
     roulette. (Campaign counts are small; the SQLite fast path is kept.)
     """
-    return select(Campaign.id, Campaign.name, Campaign.sample_refs)
+    return select(Campaign.id, Campaign.name, Campaign.sample_refs, Campaign.owner_id)
 
 
 @router.get("/experiments/search", response_model=list[ExperimentSearchResult])
 async def search_experiments(
     q: str = Query(default="", description="搜索关键词"),
+    request: Request = None,  # type: ignore[assignment]
 ) -> list[ExperimentSearchResult]:
-    """Search across all campaigns by keyword (tags, params, measurements)."""
+    """Search campaigns visible to the caller by keyword (tags, params,
+    measurements). Audit P1-1: rows from another owner's campaign are
+    filtered out (legacy owner-less rows stay visible, as everywhere)."""
     # Local SQLite scan — P-8: filter refs in SQL via json_each/json_extract
     # instead of pulling every campaign's full sample_refs JSON into Python.
     # The SQL predicate mirrors the old Python one: q (case-insensitive) is a
@@ -1516,16 +1568,26 @@ async def search_experiments(
     # text would miss ensure_ascii-escaped characters).
     results: list[ExperimentSearchResult] = []
     from ..db.database import default_session_factory
+    from ..middleware.api_auth import request_owner
+
+    current_owner = request_owner(request) if request is not None else "default"
     with default_session_factory()() as session:
         if session.bind.dialect.name == "postgresql":
             ref_rows = [
-                (camp_id, camp_name, ref)
-                for camp_id, camp_name, refs in session.execute(_pg_search_stmt())
+                (camp_id, camp_name, ref, camp_owner)
+                for camp_id, camp_name, refs, camp_owner in session.execute(_pg_search_stmt())
                 for ref in (refs if isinstance(refs, list) else [])
             ]
         else:
             ref_rows = session.execute(_sqlite_search_stmt(q))
-        for camp_id, camp_name, ref_json in ref_rows:
+        for camp_id, camp_name, ref_json, camp_owner in ref_rows:
+            if (
+                current_owner != "default"
+                and camp_owner
+                and camp_owner != "default"
+                and camp_owner != current_owner
+            ):
+                continue
             try:
                 # SQLite yields ref JSON text; PG yields parsed objects.
                 if isinstance(ref_json, str):
@@ -1708,10 +1770,12 @@ def _parse_iso(s: str) -> datetime | None:
 )
 def campaign_rounds(
     campaign_id: int,
+    request: Request,
     page: int = Query(1, ge=1),
     page_size: int = Query(5, ge=1, le=20),
 ) -> CampaignRoundsResponse:
     """按 round 分页查看 DOE + 台账（时间窗口推断）。"""
+    _assert_campaign_owner(request, campaign_id)
     rounds, unassociated = _campaign_rounds_data(campaign_id)
     total = len(rounds)
     start = (page - 1) * page_size
@@ -1734,11 +1798,11 @@ def reset_loop(
     自动路径是 dispatch 时的收敛重估（数据变了会自动恢复）；这个接口是手动兜底：
     用户改了目标/想从头迭代时调用。404 = campaign 不存在。
     """
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
     from ..services.workbench_loop import reset_campaign_loop
 
     try:
-        assert_owner(campaign_owner(campaign_id), get_current_owner(request))
+        assert_owner(campaign_owner(campaign_id), request_owner(request))
     except CampaignNotFoundError:
         raise HTTPException(status_code=404, detail="Campaign not found") from None
     if not reset_campaign_loop(campaign_id):
@@ -1746,7 +1810,7 @@ def reset_loop(
     # G P2-10: reset 审计日志 —— 手动清空 loop_history 是破坏性操作，需留痕。
     logger.warning(
         "reset-loop: campaign %s 的 loop_history 已被用户 %s 手动清空",
-        campaign_id, get_current_owner(request),
+        campaign_id, request_owner(request),
     )
     return {"status": "success", "message": f"Loop history reset for campaign {campaign_id}"}
 
@@ -1777,12 +1841,12 @@ def pause_doecyle(
     is kept in the database, so this works without Redis; a pause lapses on its own after its TTL and the status
     endpoint then reports ``lapsedAt``.
     """
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
     from ..services.workbench_loop import get_doecyle_status as _status
     from ..services.workbench_loop import pause_resume_doecyle
 
     try:
-        assert_owner(campaign_owner(campaign_id), get_current_owner(request))
+        assert_owner(campaign_owner(campaign_id), request_owner(request))
         success = pause_resume_doecyle(campaign_id, payload.isPaused, ttl_hours=payload.ttlHours)
     except CampaignNotFoundError:
         raise HTTPException(status_code=404, detail="Campaign not found") from None
@@ -1813,11 +1877,11 @@ def get_doecycle_status(
     Returns: ``{"isPaused", "lastUpdated" (when it was paused), "campaignId", "pausedUntil" (null = until resumed),
     "lapsedAt" (a pause that ran out by itself within the last week)}``; times are ISO-8601 UTC.
     """
-    from ..middleware.api_auth import assert_owner, get_current_owner
+    from ..middleware.api_auth import assert_owner, request_owner
     from ..services.workbench_loop import get_doecyle_status as _impl
 
     try:
-        assert_owner(campaign_owner(campaign_id), get_current_owner(request))
+        assert_owner(campaign_owner(campaign_id), request_owner(request))
     except CampaignNotFoundError:
         pass  # nothing to protect, and "not paused" is what an unknown campaign has always answered
     status_val = _impl(campaign_id)

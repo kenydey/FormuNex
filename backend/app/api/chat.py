@@ -86,9 +86,13 @@ class ChatRequestValidated(ChatRequest):
 def _bind_owner(req: ChatRequestValidated, request: Request | None) -> None:
     """Record the caller's owner on the request so the structured (Text2SQL) half reads only what they may see."""
     if request is not None:
-        from ..middleware.api_auth import get_current_owner
+        from ..middleware.api_auth import request_owner
 
-        req._owner_id = get_current_owner(request)
+        # Audit P1-1 (2027-01-01): request_owner, not get_current_owner —
+        # the latter is always "default" for JWT users unless
+        # FORMUNEX_MULTI_USER is on, which silently disabled the
+        # Text2SQL owner scope for every signed-in caller.
+        req._owner_id = request_owner(request)
 
 
 
