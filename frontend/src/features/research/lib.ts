@@ -1,5 +1,6 @@
 /** Pure helpers of the research area (unit-tested in lib.test.ts). */
 import { idsMatch } from "@/features/requirements/sourceRows";
+import { firstSafeUrl } from "@/shared/safeUrl";
 import type {
   ChatTurn, EmbodimentDraft, Evidence, KbIngestDoc, KbIngestProgress, PreflightFinding, SearchProgress, SourceStatus, SourceType,
 } from "./types";
@@ -122,8 +123,8 @@ export function pageLabel(ev: Pick<Evidence, "page" | "page_end">): string | nul
 export function citationTarget(ev: Evidence): { internal: string } | { external: string } | null {
   const kb = /^kb:([^#]+)/.exec(ev.identifier || "");
   if (kb) return { internal: `/knowledge/sources/${encodeURIComponent(kb[1])}` };
-  const href = ev.oa_pdf_url || ev.url || ev.url_alt;
-  return href && /^https?:/i.test(href) ? { external: href } : null;
+  const href = firstSafeUrl(ev.oa_pdf_url, ev.url, ev.url_alt);
+  return href ? { external: href } : null;
 }
 
 /** Last *n* finished turns sent as chat history. */

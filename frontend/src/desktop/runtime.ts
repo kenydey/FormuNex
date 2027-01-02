@@ -5,6 +5,7 @@
 import { create } from "zustand";
 import { setRefreshStore, type RefreshStore } from "@/api/auth";
 import { setApiBase } from "@/api/base";
+import { safeInternalPath } from "@/shared/safeUrl";
 import { deepLinkRoute, desktop, isDesktop, type DesktopInfo } from "./bridge";
 
 interface DesktopState {
@@ -76,7 +77,10 @@ export async function startDeepLinks(navigate: (route: string) => void): Promise
   }
   try {
     const { listen } = await import("@tauri-apps/api/event");
-    offs.push(await listen<string>("deep-link://open", (e) => navigate(e.payload)));
+    offs.push(await listen<string>("deep-link://open", (e) => {
+      const route = safeInternalPath(e.payload);
+      if (route) navigate(route);
+    }));
   } catch {
     // shell-event forwarding unavailable; plugin links above still work
   }

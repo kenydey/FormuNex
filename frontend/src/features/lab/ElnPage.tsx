@@ -8,6 +8,7 @@ import { useSession } from "@/app/session";
 import { useUi } from "@/app/store";
 import { errorText } from "@/shared/feedback";
 import { StatusTag } from "@/shared/tags";
+import { safeUrl } from "@/shared/safeUrl";
 import type { LabTask } from "./types";
 
 interface Conflict { id: string; connector: string; external_id: string; external_url: string; task_no: string | null; local: Record<string, number>; remote: Record<string, number>; created_at: string }
@@ -60,7 +61,7 @@ export default function ElnPage() {
         headerTitle={t("eln.conflicts", "同步冲突（两侧都改过）")}
         columns={[
           { title: t("tasks.no", "任务单"), dataIndex: "task_no" },
-          { title: t("eln.remote_record", "外部记录"), render: (_d, r) => r.external_url ? <a href={r.external_url} target="_blank" rel="noreferrer">{r.connector} #{r.external_id}</a> : `${r.connector} #${r.external_id}` },
+          { title: t("eln.remote_record", "外部记录"), render: (_d, r) => safeUrl(r.external_url) ? <a href={safeUrl(r.external_url)!} target="_blank" rel="noreferrer">{r.connector} #{r.external_id}</a> : `${r.connector} #${r.external_id}` },
           { title: t("eln.local", "FormuNex"), render: (_d, r) => JSON.stringify(r.local) },
           { title: t("eln.remote", "外部"), render: (_d, r) => JSON.stringify(r.remote) },
           { title: t("common.actions", "操作"), valueType: "option", render: (_d, r) => can("lab.review") ? [

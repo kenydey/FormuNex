@@ -189,6 +189,28 @@ describe("CitationAnswer web cards (batch 2)", () => {
     expect(screen.getByTestId("citation-card-3")).toHaveTextContent("知识库");
     expect(screen.getByRole("link", { name: "网页标题" })).toHaveAttribute("href", "https://www.example.com/a");
   });
+
+  it("never renders a javascript:/data: evidence URL as a link (F10-01)", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <CitationAnswer
+          content={"甲 [^1] 乙 [^2]\n\n[^1]: 恶意一\n\n[^2]: 恶意二"}
+          citations={[
+            { source: "Tavily", identifier: "x1", title: "恶意标题一", snippet: "s1", relevance: 0.9,
+              url: "javascript:alert(1)" },
+            { source: "Tavily", identifier: "x2", title: "恶意标题二", snippet: "s2", relevance: 0.8,
+              url: "data:text/html,<script>alert(1)</script>" },
+          ]}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("link", { name: "恶意标题一" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "恶意标题二" })).toBeNull();
+    expect(screen.getByText("恶意标题一")).toBeInTheDocument();
+    for (const a of container.querySelectorAll("a")) {
+      expect(a.getAttribute("href") ?? "").not.toMatch(/^(javascript|data):/i);
+    }
+  });
 });
 
 describe("ChatPage chem mode (form B batch 1)", () => {

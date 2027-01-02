@@ -14,6 +14,7 @@ import { call } from "@/api/client";
 import { postSse } from "@/api/stream";
 import { useUi } from "@/app/store";
 import { ErrorAlert, errorText } from "@/shared/feedback";
+import { safeUrl } from "@/shared/safeUrl";
 import { CitationAnswer, sourceHref } from "./CitationAnswer";
 import { ChatComposerPlus, TokenPicker, filterSkills, useSkills, type ChatMode, type ComposerSelection, type PickItem } from "./ChatComposerPlus";
 import { ToolCards } from "./ToolCards";
@@ -51,7 +52,7 @@ function CitationChips({ citations }: { citations: Evidence[] }) {
         return (
           <Tooltip key={`${c.identifier}-${i}`} title={tip}>
             {sid ? <Link to={sourceHref(sid, c.page)}>{tag}</Link>
-              : c.url ? <a href={c.url} target="_blank" rel="noopener noreferrer">{tag}</a> : tag}
+              : safeUrl(c.url) ? <a href={safeUrl(c.url)!} target="_blank" rel="noopener noreferrer">{tag}</a> : tag}
           </Tooltip>
         );
       })}

@@ -10,6 +10,7 @@ import { call, fetchBlobUrl } from "@/api/client";
 import { useSession } from "@/app/session";
 import { ErrorAlert, errorText } from "@/shared/feedback";
 import { StatusTag } from "@/shared/tags";
+import { safeMediaUrl } from "@/shared/safeUrl";
 import type { Instrument, LabTask, Measurement, Method } from "./types";
 import { siblingNav } from "./matrixNav";
 import "./grid.css";
@@ -166,8 +167,8 @@ export default function TaskDetailPage() {
           { title: t("common.actions", "操作"), width: 140, render: (_d, r: TaskAttachment) => [
             <a key="dl" onClick={async () => {
               try {
-                const url = await fetchBlobUrl(`/api/lab/tasks/${taskId}/attachments/${r.id}/download`);
-                window.open(url, "_blank", "noopener");
+                const url = safeMediaUrl(await fetchBlobUrl(`/api/lab/tasks/${taskId}/attachments/${r.id}/download`));
+                if (url) window.open(url, "_blank", "noopener");
               } catch (e) { message.error(errorText(e)); }
             }}>{t("tasks.download", "下载")}</a>,
             can("doe.write", data.project_id) && <a key="del" onClick={() => modal.confirm({

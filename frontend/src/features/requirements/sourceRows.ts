@@ -3,6 +3,8 @@
  * merges the project's session evidence (workspace.sources) with its persisted KB source documents.
  */
 
+import { firstSafeUrl } from "@/shared/safeUrl";
+
 const OFFICES = "CN|US|EP|WO|JP|KR|DE|GB|FR";
 
 export function normalizePatentPub(raw: string | null | undefined): string | null {
@@ -90,11 +92,7 @@ export interface SourceRow {
 }
 
 export function resolveOpenUrl(row: { evidence?: Evidence; url?: string | null }): string | null {
-  for (const u of [row.evidence?.oa_pdf_url, row.url, row.evidence?.url_alt]) {
-    const s = (u || "").trim();
-    if (s.startsWith("http://") || s.startsWith("https://")) return s;
-  }
-  return null;
+  return firstSafeUrl(row.evidence?.oa_pdf_url, row.url, row.evidence?.url_alt);
 }
 
 /** Workspace ``sources`` entries that look like Evidence (the payload may hold legacy junk). */

@@ -4,6 +4,7 @@ import type { Components } from "react-markdown";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { Markdown } from "@/shared/Markdown";
+import { safeInternalPath, safeMediaUrl, safeUrl } from "@/shared/safeUrl";
 import { metaList, parseWikiFrontMatter } from "./frontMatter";
 import { buildWikiLinkIndex, isKindKeyTarget, parseWikiHref, rewriteWikiLinks, type WikiLinkIndexEntry } from "./wikilinks";
 
@@ -48,7 +49,7 @@ function WikiReaderImpl({ page, linkPages = [], onNavigate }: Props) {
       const wiki = parseWikiHref(href);
       if (wiki?.kind === "path") {
         return onNavigate
-          ? <a href={href} title={wiki.value} onClick={(e) => { e.preventDefault(); onNavigate(wiki.value); }}>{children}</a>
+          ? <a href={safeInternalPath(href) ?? "#"} title={wiki.value} onClick={(e) => { e.preventDefault(); onNavigate(wiki.value); }}>{children}</a>
           : <Link to={href!} title={wiki.value}>{children}</Link>;
       }
       if (wiki?.kind === "dead") {
@@ -61,13 +62,16 @@ function WikiReaderImpl({ page, linkPages = [], onNavigate }: Props) {
           </Tooltip>
         );
       }
-      const external = /^https?:/i.test(href || "");
-      return <a href={href} target={external ? "_blank" : undefined} rel={external ? "noreferrer noopener" : undefined}>{children}</a>;
+      const safe = safeUrl(href);
+      if (!safe) return <span>{children}</span>;
+      const external = /^https?:/i.test(safe);
+      return <a href={safe} target={external ? "_blank" : undefined} rel={external ? "noreferrer noopener" : undefined}>{children}</a>;
     },
     img({ src, alt }) {
-      if (!src || typeof src !== "string") return null;
+      const safe = safeMediaUrl(typeof src === "string" ? src : null);
+      if (!safe) return alt ? <span>{alt}</span> : null;
       return (
-        <img src={src} alt={alt || ""} title={t("wiki.zoom", "点击放大")} onClick={() => setPreview(src)}
+        <img src={safe} alt={alt || ""} referrerPolicy="no-referrer" title={t("wiki.zoom", "点击放大")} onClick={() => setPreview(safe)}
           style={{ maxHeight: 256, maxWidth: "100%", objectFit: "contain", cursor: "zoom-in", borderRadius: token.borderRadius }} />
       );
     },

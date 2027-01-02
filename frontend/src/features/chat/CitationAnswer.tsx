@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { Markdown } from "@/shared/Markdown";
+import { safeUrl } from "@/shared/safeUrl";
 import { evidenceToAnchors, maskCitationMarkers, parseFootnotes, rehypeCitationRefs, splitCitationMarkdown } from "./logic";
 import type { Evidence } from "./types";
 
@@ -61,8 +62,8 @@ export function CitationAnswer({ content, citations }: { content: string; citati
                         : f.anchor.source === "wiki" ? "Wiki" : f.anchor.source}
                     </Tag>
                   )}
-                {f.anchor && (f.anchor.web && f.anchor.url
-                  ? <Typography.Link strong href={f.anchor.url} target="_blank" rel="noopener noreferrer">{f.anchor.title}</Typography.Link>
+                {f.anchor && (f.anchor.web && safeUrl(f.anchor.url)
+                  ? <Typography.Link strong href={safeUrl(f.anchor.url)!} target="_blank" rel="noopener noreferrer">{f.anchor.title}</Typography.Link>
                   : <Typography.Text strong>{f.anchor.title}</Typography.Text>)}
                 {f.anchor?.web && f.anchor.domain && (
                   <Typography.Text type="secondary" data-testid={`citation-web-domain-${f.id}`}>{f.anchor.domain}</Typography.Text>
@@ -79,7 +80,9 @@ export function CitationAnswer({ content, citations }: { content: string; citati
               {f.anchor?.snippet && <Typography.Paragraph type="secondary" ellipsis={{ rows: 3, expandable: true }} style={{ margin: "4px 0 0" }}>
                 {f.anchor.snippet}
               </Typography.Paragraph>}
-              {f.anchor?.url && <Typography.Link href={f.anchor.url} target="_blank" rel="noopener noreferrer">{f.anchor.url}</Typography.Link>}
+              {f.anchor?.url && (safeUrl(f.anchor.url)
+                ? <Typography.Link href={safeUrl(f.anchor.url)!} target="_blank" rel="noopener noreferrer">{f.anchor.url}</Typography.Link>
+                : <Typography.Text type="secondary">{f.anchor.url}</Typography.Text>)}
               {f.content && <Markdown content={f.content} />}
             </Card>
           ))}
