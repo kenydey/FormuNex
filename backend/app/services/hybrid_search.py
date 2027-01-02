@@ -1016,7 +1016,8 @@ def hybrid_search(
             pass
         # 结构相似搜索增强：查询含 SMILES 时并入结构索引结果（fail-open）
         try:
-            responses = _augment_with_structure_search(query, responses, top_k)
+            responses = _augment_with_structure_search(
+                query, responses, top_k, project_id, include_global)
         except Exception:
             pass
         # S-6: 无结果时 LLM 改写查询重试一次
@@ -1093,8 +1094,16 @@ def _augment_with_crosslingual(query: str, responses: list, top_k: int,
 
 
 def _augment_with_structure_search(query: str, responses: list,
-                                   top_k: int) -> list:
-    """查询含 SMILES 时，用 Tanimoto 相似搜索补充结果（去重后截断 top_k）。"""
+                                   top_k: int,
+                                   project_id: str | None = None,
+                                   include_global: bool = True) -> list:
+    """查询含 SMILES 时，用 Tanimoto 相似搜索补充结果（去重后截断 top_k）。
+
+    KB26-01: 结构索引本身无项目维度，命中 chunk 必须经
+    ``chunks_by_ids(project_id=..., include_global=...)`` 回查过滤，
+    与 faiss extras 路径同口径——否则带 project_id 的 hybrid_search
+    只要查询含 SMILES 就会并入其他项目的 chunk 全文。
+    """
     from .chem_extract import extract_smiles
     from .structure_index import search_similar_structures, rdkit_available
     if not rdkit_available():
@@ -1119,7 +1128,12 @@ def _augment_with_structure_search(query: str, responses: list,
         from ..db.chunk_store import get_chunk_store
         store = get_chunk_store()
         chunk_ids = [h["chunk_id"] for h in extra]
-        chunks = {c.id: c for c in store.chunks_by_ids(chunk_ids)}
+        chunks = {
+            c.id: c
+            for c in store.chunks_by_ids(
+                chunk_ids, project_id, include_global=include_global
+            )
+        }
         for hit in extra:
             chunk = chunks.get(hit["chunk_id"])
             if chunk:

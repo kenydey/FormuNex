@@ -72,7 +72,12 @@ def detect_mode(query: str) -> RetrievalMode:
     return "auto"
 
 
-def resolve_query(query: str, *, settings: Settings | None = None) -> EntityResolveResponse:
+def resolve_query(
+    query: str,
+    *,
+    settings: Settings | None = None,
+    project_id: str | None = None,
+) -> EntityResolveResponse:
     settings = settings or get_settings()
     q = (query or "").strip()
     mode = detect_mode(q)
@@ -166,7 +171,7 @@ def resolve_query(query: str, *, settings: Settings | None = None) -> EntityReso
 
     expanded_ids = list(seen)
     for eid in list(seen):
-        for dst in store.linked_dst_ids(eid):
+        for dst in store.linked_dst_ids(eid, project_id=project_id):
             if dst not in seen:
                 expanded_ids.append(dst)
                 row = store.get_entity(dst)
@@ -195,7 +200,9 @@ def resolve_query(query: str, *, settings: Settings | None = None) -> EntityReso
     if primary_id:
         from .graph_query import get_entity_relations
 
-        top_relations = get_entity_relations(primary_id, limit=8)
+        top_relations = get_entity_relations(
+            primary_id, limit=8, project_id=project_id
+        )
 
     return EntityResolveResponse(
         query=q,

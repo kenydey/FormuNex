@@ -108,6 +108,7 @@ def test_grayscale_dossier_report_and_claims_doe(env):
         markdown=poisoned,
         source_ids=list(row.source_ids or []),
         flags=list(row.flags or []),
+        project_id=row.project_id,
     )
 
     refresh = refresh_dossier(pid)

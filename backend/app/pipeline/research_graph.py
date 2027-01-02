@@ -181,7 +181,11 @@ def _retrieval_queries(
     return [query] + [q for q in questions if q != topic]
 
 
-def _search_one(query: str, settings: Settings, *, hyde: bool = False, domain: str | None = None) -> list[Evidence]:
+def _req_project_id(req) -> str | None:
+    return (getattr(req, "project_id", None) or "").strip() or None
+
+
+def _search_one(query: str, settings: Settings, *, hyde: bool = False, domain: str | None = None, project_id: str | None = None) -> list[Evidence]:
     """One retrieval, optionally through a hypothetical-answer expansion.
 
     HyDE is applied to the primary query only, not to every sub-question. Its
@@ -196,7 +200,7 @@ def _search_one(query: str, settings: Settings, *, hyde: bool = False, domain: s
         from ..services.rag import hyde_expand
 
         query = hyde_expand(query, domain=domain)
-    return [h.evidence for h in colbert_store.search(query, settings=settings)]
+    return [h.evidence for h in colbert_store.search(query, settings=settings, project_id=project_id)]
 
 
 def retrieve_node(
@@ -208,8 +212,9 @@ def retrieve_node(
     settings = settings or get_settings()
     query = state.get("query") or state.get("topic") or ""
     pre = state.get("pre_index") or []
+    project_id = _req_project_id(state.get("req"))
     if pre:
-        colbert_store.index_evidence(pre, settings=settings)
+        colbert_store.index_evidence(pre, settings=settings, project_id=project_id)
 
     backend = colbert_store.active_backend(settings)
     if backend == "colbert":
@@ -234,11 +239,12 @@ def retrieve_node(
         from . import subquestions
 
         evidence = subquestions.merge_evidence(
-            [_search_one(q, settings, hyde=(i < hyde_limit), domain=domain_val)
+            [_search_one(q, settings, hyde=(i < hyde_limit), domain=domain_val,
+                         project_id=project_id)
              for i, q in enumerate(queries)]
         )
     else:
-        evidence = _search_one(queries[0], settings, hyde=True, domain=domain_val)
+        evidence = _search_one(queries[0], settings, hyde=True, domain=domain_val, project_id=project_id)
     # User-supplied sources are high-trust: keep them as candidates ahead of
     # the retrieved hits (deduped) so an explicit pre-load always surfaces.
     if pre:
@@ -341,7 +347,9 @@ def fallback_node(
         evidence = degrade_return(logger, exc, "CRAG fallback search failed", [])
 
     if evidence:
-        colbert_store.index_evidence(evidence, settings=settings)
+        colbert_store.index_evidence(
+            evidence, settings=settings, project_id=_req_project_id(req)
+        )
         # v28 R-1: 写独立键 —— 此前直接覆盖 state["evidence"]，紧接着的
         # retrieve_node 全新检索又把它覆盖掉，纠错 evidence 从未进入第二轮 grade。
         state["fallback_evidence"] = evidence
@@ -733,9 +741,12 @@ def resolve_grounded_evidence(
     # and use the active retrieval backend directly.
     from ..services import colbert_store
     pre = pre_index or []
+    project_id = _req_project_id(req)
     if pre:
-        colbert_store.index_evidence(pre, settings=settings)
-    hits = colbert_store.search(q, k=settings.colbert_top_k, settings=settings)
+        colbert_store.index_evidence(pre, settings=settings, project_id=project_id)
+    hits = colbert_store.search(
+        q, k=settings.colbert_top_k, settings=settings, project_id=project_id
+    )
     evidence = [h.evidence for h in hits]
     # User-supplied sources are high-trust: keep them as candidates ahead of
     # the retrieved hits (deduped), mirroring retrieve_node's pre_index merge —

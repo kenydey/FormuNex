@@ -243,7 +243,7 @@ def _augment_with_kb(
             k_semantic=settings.kb_chat_top_k,
         )
         if include_entity_resolution:
-            resolution = build_resolution_summary(question)
+            resolution = build_resolution_summary(question, project_id=project_id)
         kg_stats = result.stats
         added = max(0, len(result.evidence) - len(sources)) + wiki_added
         return result.evidence, added, resolution, kg_stats

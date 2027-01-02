@@ -414,6 +414,7 @@ def run_storm_report(
         markdown=md,
         source_ids=cite_ids[:40],
         flags=flags,
+        project_id=pid,
     )
     out["title"] = title
     out["persisted"] = True

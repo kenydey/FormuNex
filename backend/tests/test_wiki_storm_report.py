@@ -514,6 +514,7 @@ def test_storm_excluded_from_doe_and_claims(env):
         source_ids=list(row.source_ids or []) if row else [],
         flags=list(row.flags or ["storm", "draft"]) if row else ["storm", "draft"],
         replace_source_ids=True,
+        project_id=row.project_id if row else pid,
     )
 
     bounds = wiki_parameter_bounds()

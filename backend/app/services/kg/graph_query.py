@@ -119,15 +119,25 @@ def get_entity_relations(
     link_types: list[str] | None = None,
     extraction_method: str | None = None,
     limit: int = 50,
+    project_id: str | None = None,
+    include_global: bool = True,
 ) -> list[KGRelationView]:
+    """Relations visible in ``project_id`` scope (KB26-05).
+
+    Unscoped (``project_id=None``) sees global-evidence links only;
+    evidence sentences from another project's documents never surface.
+    """
     store = get_entity_store()
     types = link_types or list(SEMANTIC_LINK_TYPES)
     links = store.get_links_for_entity(
         entity_id,
         direction=direction,
         link_types=types,
-        limit=limit if not extraction_method else limit * 3,
+        limit=(limit if not extraction_method else limit * 3) * 3,
     )
+    links = store.filter_visible_links(
+        links, project_id=project_id, include_global=include_global
+    )[: limit if not extraction_method else limit * 3]
     cache: dict[str, str] = {}
     views = [link_to_view(link, name_cache=cache) for link in links]
     if extraction_method:
@@ -148,6 +158,8 @@ def find_path(
     *,
     max_depth: int = 4,
     link_types: list[str] | None = None,
+    project_id: str | None = None,
+    include_global: bool = True,
 ) -> KGPathResponse:
     if src_entity_id == dst_entity_id:
         cache: dict[str, str] = {}
@@ -171,7 +183,13 @@ def find_path(
         current, path = queue.popleft()
         if len(path) >= max_depth:
             continue
-        links = store.get_links_for_entity(current, direction="both", link_types=list(types), limit=80)
+        links = store.filter_visible_links(
+            store.get_links_for_entity(
+                current, direction="both", link_types=list(types), limit=240
+            ),
+            project_id=project_id,
+            include_global=include_global,
+        )[:80]
         for link in links:
             rel_view = link_to_view(link, name_cache=cache)
             neighbors: list[tuple[str, bool]] = []
@@ -245,6 +263,8 @@ def discover_substitutes(
     *,
     limit: int = 10,
     max_depth: int = 2,
+    project_id: str | None = None,
+    include_global: bool = True,
 ) -> KGSubstituteDiscoverResponse:
     store = get_entity_store()
     cache: dict[str, str] = {}
@@ -259,7 +279,7 @@ def discover_substitutes(
         from .contradiction import detect_contradictions
 
         if get_settings().kg_contradiction_demote:
-            _resp = detect_contradictions(entity_id)
+            _resp = detect_contradictions(entity_id, project_id=project_id)
             for _m in _resp.contradictions:
                 _contra_map[_m.target_entity_id] = _m.contradiction_type
     except Exception as _exc:  # pragma: no cover - defensive
@@ -285,12 +305,16 @@ def discover_substitutes(
         )
 
     # Direct substitutes: outgoing substitutes + incoming (reverse)
-    direct = store.get_links_for_entity(
-        entity_id,
-        direction="both",
-        link_types=["substitutes"],
-        limit=limit * 2,
-    )
+    direct = store.filter_visible_links(
+        store.get_links_for_entity(
+            entity_id,
+            direction="both",
+            link_types=["substitutes"],
+            limit=limit * 6,
+        ),
+        project_id=project_id,
+        include_global=include_global,
+    )[: limit * 2]
     for link in direct:
         rel = link_to_view(link, name_cache=cache)
         if link.link_type != "substitutes":
@@ -321,12 +345,16 @@ def discover_substitutes(
         for cand in frontier:
             if len(candidates) >= limit:
                 break
-            bridge_links = store.get_links_for_entity(
-                cand.entity_id,
-                direction="both",
-                link_types=["substitutes"],
-                limit=20,
-            )
+            bridge_links = store.filter_visible_links(
+                store.get_links_for_entity(
+                    cand.entity_id,
+                    direction="both",
+                    link_types=["substitutes"],
+                    limit=60,
+                ),
+                project_id=project_id,
+                include_global=include_global,
+            )[:20]
             for link in bridge_links:
                 if link.link_type != "substitutes":
                     continue
@@ -382,7 +410,11 @@ def discover_substitutes(
     # measured 优先：实测边涉及的实体前置
     _measured: set[str] = set()
     try:
-        for link in store.get_links_for_entity(entity_id, direction="both", link_types=["substitutes", "inhibits", "synergizes"], limit=200):
+        for link in store.filter_visible_links(
+            store.get_links_for_entity(entity_id, direction="both", link_types=["substitutes", "inhibits", "synergizes"], limit=200),
+            project_id=project_id,
+            include_global=include_global,
+        ):
             if getattr(link, "extraction_method", None) == "measured":
                 _measured.add(link.src_entity_id)
                 _measured.add(link.dst_entity_id)

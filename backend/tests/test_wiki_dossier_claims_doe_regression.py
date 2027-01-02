@@ -134,6 +134,7 @@ def test_poisoned_dossier_and_report_ignored_by_doe(env):
         source_ids=[],
         flags=["unreviewed", "llm_generated"],
         replace_source_ids=True,
+        project_id=pid,
     )
 
     report_out = generate_report(pid, "briefing", persist=True)
@@ -155,6 +156,7 @@ def test_poisoned_dossier_and_report_ignored_by_doe(env):
         source_ids=[],
         flags=["draft_not_claims"],
         replace_source_ids=True,
+        project_id=pid,
     )
 
     bounds = wiki_parameter_bounds()
@@ -204,6 +206,7 @@ def test_claims_filter_strips_dossier_and_report_wiki_hits(env):
         source_ids=["src-lit-1"],
         flags=["unreviewed"],
         replace_source_ids=True,
+        project_id=pid,
     )
     r_path = project_report_path(pid, "briefing")
     rmd = wiki.read_markdown(r_path) or ""
@@ -217,6 +220,7 @@ def test_claims_filter_strips_dossier_and_report_wiki_hits(env):
         source_ids=["src-lit-1"],
         flags=["draft_not_claims"],
         replace_source_ids=True,
+        project_id=pid,
     )
 
     raw = [

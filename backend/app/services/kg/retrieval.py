@@ -55,7 +55,7 @@ def retrieve(
             stats=KGRetrieveStats(semantic_hits=len(hits)),
         )
 
-    resolved = resolve_query(query, settings=settings)
+    resolved = resolve_query(query, settings=settings, project_id=project_id)
     plan_mode = mode if mode != "auto" else resolved.mode
     if plan_mode == "auto":
         plan_mode = "semantic"
@@ -231,9 +231,11 @@ def _wikilink_expansion(
         return [], 0
 
 
-def build_resolution_summary(query: str, resolved=None) -> EntityResolutionSummary:
+def build_resolution_summary(
+    query: str, resolved=None, *, project_id: str | None = None
+) -> EntityResolutionSummary:
     if resolved is None:
-        resolved = resolve_query(query)
+        resolved = resolve_query(query, project_id=project_id)
     return EntityResolutionSummary(
         query=query,
         chemicals=resolved.chemicals,

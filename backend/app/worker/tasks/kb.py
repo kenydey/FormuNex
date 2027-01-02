@@ -288,6 +288,15 @@ def _file_ingest_body(task_id: str, payload: dict) -> dict:
             del content
 
         all_evidence.extend(outcome.evidence)
+        # KB26-02: per-file registry stamp (project + source) so delete /
+        # archive can purge exactly this file's snippets. The aggregate
+        # index at the end is gone — it had no source dimension.
+        if outcome.extraction_status != "skipped" and outcome.evidence:
+            colbert_store.index_evidence(
+                outcome.evidence,
+                project_id=project_id,
+                source_id=outcome.source_id,
+            )
         all_warnings.extend(f"{name}：{w}" for w in (outcome.warnings or []))
         files_processed += 1
         if outcome.source_id:
@@ -338,9 +347,7 @@ def _file_ingest_body(task_id: str, payload: dict) -> dict:
         message="建立检索索引…",
         progress=0.95,
     )
-    # P0-1: "skipped" 仅=无真实文本（see api/ingest.py）。
-    if last_extraction_status != "skipped":
-        colbert_store.index_evidence(all_evidence)
+    # Registry indexing happens per file above (KB26-02 source stamps).
     result = {
         "evidence": [e.model_dump() for e in all_evidence],
         "total": len(all_evidence),
@@ -655,6 +662,19 @@ def run_kb_reparse_task(self, payload: dict) -> dict:
 
 
 
+def _stamp_source_project(outcome, project_id: str | None) -> None:
+    """KB26-02: scope a freshly ingested source to its project (best-effort,
+    mirrors the file-ingest stamp)."""
+    if not project_id or not getattr(outcome, "source_id", None):
+        return
+    try:
+        from ...db.source_store import get_source_store
+
+        get_source_store().update_fields(outcome.source_id, project_id=project_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ingest project scope skipped: %s", exc)
+
+
 def _url_ingest_impl(task_id: str, payload: dict) -> dict:
     """Stage 3 / SR-026: ``POST /ingest/url`` worker body (was inline).
 
@@ -668,14 +688,20 @@ def _url_ingest_impl(task_id: str, payload: dict) -> dict:
     from ...services.ingestion import ingest_url
 
     url = str(payload.get("url") or "").strip()
+    project_id = str(payload.get("project_id") or "").strip() or None
     try:
         publish_progress(
             task_id, TaskProgressStatus.RUNNING, stage="ingest",
             message="抓取中…", progress=0.02,
         )
         outcome = ingest_url(url)
+        _stamp_source_project(outcome, project_id)
         if outcome.extraction_status != "skipped":
-            colbert_store.index_evidence(outcome.evidence)
+            colbert_store.index_evidence(
+                outcome.evidence,
+                project_id=project_id,
+                source_id=outcome.source_id,
+            )
         result = _to_ingest_response(url, outcome).model_dump(mode="json")
     except Exception as exc:
         logger.exception("url ingest failed for %s", url)
@@ -709,6 +735,7 @@ def _task_ingest_impl(task_id: str, payload: dict) -> dict:
 
     doc_type = str(payload.get("doc_type") or "").strip().lower()
     identifier = str(payload.get("identifier") or "").strip()
+    project_id = str(payload.get("project_id") or "").strip() or None
     try:
         publish_progress(
             task_id, TaskProgressStatus.RUNNING, stage="ingest",
@@ -717,8 +744,13 @@ def _task_ingest_impl(task_id: str, payload: dict) -> dict:
         outcome = resolve_document(doc_type, identifier)
         if outcome.error:
             raise RuntimeError(outcome.error)
+        _stamp_source_project(outcome, project_id)
         if outcome.extraction_status != "skipped":
-            colbert_store.index_evidence(outcome.evidence)
+            colbert_store.index_evidence(
+                outcome.evidence,
+                project_id=project_id,
+                source_id=outcome.source_id,
+            )
         result = _to_ingest_response(outcome.identifier, outcome).model_dump(mode="json")
     except Exception as exc:
         logger.exception("task ingest failed for %s %s", doc_type, identifier)

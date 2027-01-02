@@ -9,7 +9,7 @@ from sqlalchemy import Text, cast, func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker, attributes
 
-from .models import KGEntity, KGEntityLink, KGMention
+from .models import KGEntity, KGEntityLink, KGMention, SourceDocument
 from .session_utils import commit_session
 from .db_common import escape_like
 
@@ -437,6 +437,7 @@ class EntityStore:
         link_types: list[str] | None = None,
         limit: int = 5000,
         valid_only: bool = True,
+        offset: int = 0,
     ) -> list[KGEntityLink]:
         """Scan semantic (or filtered) links for Hub material graph projection."""
         types = list(link_types) if link_types else list(SEMANTIC_LINK_TYPES)
@@ -448,6 +449,7 @@ class EntityStore:
                 q = q.filter(KGEntityLink.is_valid.is_(True))
             return (
                 q.order_by(KGEntityLink.confidence.desc())
+                .offset(max(0, offset))
                 .limit(max(1, min(limit, 20000)))
                 .all()
             )
@@ -574,14 +576,109 @@ class EntityStore:
                 "links_by_type": {k: int(v) for k, v in by_link_type.items()},
             }
 
-    def linked_dst_ids(self, src_entity_id: str) -> list[str]:
+    def source_scopes(
+        self, source_ids: list[str]
+    ) -> dict[str, tuple[str | None, bool]]:
+        """{source_id: (project_id, archived)} for known SourceDocuments."""
+        ids = [i for i in dict.fromkeys(source_ids) if i]
+        if not ids:
+            return {}
         with self._session_factory() as session:
             rows = (
-                session.query(KGEntityLink.dst_entity_id)
-                .filter(KGEntityLink.src_entity_id == src_entity_id)
+                session.query(
+                    SourceDocument.id,
+                    SourceDocument.project_id,
+                    SourceDocument.archived,
+                )
+                .filter(SourceDocument.id.in_(ids))
                 .all()
             )
-            return [r[0] for r in rows]
+            return {r[0]: (r[1], bool(r[2])) for r in rows}
+
+    def filter_visible_links(
+        self,
+        links: list[KGEntityLink],
+        *,
+        project_id: str | None = None,
+        include_global: bool = True,
+    ) -> list[KGEntityLink]:
+        """KB26-05: project-scope KG links via their evidence sources.
+
+        Links carry no project column; the dimension lives on the
+        SourceDocument each evidence_ref cites. A ref is visible when
+        its source is in scope (own project, or global when
+        ``include_global``; unscoped queries see global only) and not
+        archived. Refs with no source (catalogue/measured edges) and
+        refs to unknown sources (legacy rows predating source linkage —
+        real ingest always creates the SourceDocument first and
+        delete strips refs) stay visible. A link is visible when it
+        has no refs or at least one visible ref; invisible refs are
+        pruned so their sentences never surface. Returns shallow
+        copies; stored rows are untouched.
+        """
+        import copy as _copy
+
+        scope = (project_id or "").strip() or None
+        all_ids = [
+            str((ref or {}).get("source_id") or "")
+            for link in links
+            for ref in (link.evidence_refs or [])
+        ]
+        scopes = self.source_scopes(all_ids)
+
+        def _ref_visible(ref) -> bool:
+            sid = str((ref or {}).get("source_id") or "")
+            if not sid or sid not in scopes:
+                return True
+            src_project, archived = scopes[sid]
+            if archived:
+                return False
+            if scope is None:
+                return src_project is None
+            if src_project == scope:
+                return True
+            return bool(include_global and src_project is None)
+
+        out: list[KGEntityLink] = []
+        for link in links:
+            refs = list(link.evidence_refs or [])
+            if not refs:
+                out.append(link)
+                continue
+            kept = [r for r in refs if _ref_visible(r)]
+            if not kept:
+                continue
+            if len(kept) != len(refs):
+                link = _copy.copy(link)
+                link.evidence_refs = kept
+            out.append(link)
+        return out
+
+    def linked_dst_ids(
+        self,
+        src_entity_id: str,
+        *,
+        project_id: str | None = None,
+        include_global: bool = True,
+    ) -> list[str]:
+        """One-hop dst ids over valid, scope-visible links only.
+
+        KB26-05: previously every link counted — invalidated edges and
+        other projects' evidence edges alike fed resolver expansion.
+        """
+        with self._session_factory() as session:
+            links = (
+                session.query(KGEntityLink)
+                .filter(
+                    KGEntityLink.src_entity_id == src_entity_id,
+                    KGEntityLink.is_valid.is_(True),
+                )
+                .all()
+            )
+        visible = self.filter_visible_links(
+            links, project_id=project_id, include_global=include_global
+        )
+        return [link.dst_entity_id for link in visible]
 
 
 _store: EntityStore | None = None

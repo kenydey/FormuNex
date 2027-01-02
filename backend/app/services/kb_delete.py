@@ -80,6 +80,23 @@ def delete_kb_source(source_id: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("kb delete: product cleanup skipped: %s", exc)
 
+    # KB26-02: ColBERT registry 同步清理——此前删源后片段仍可被任意
+    # 项目 research/recommend 检索命中。identifier 回退只限同项目范围。
+    colbert_removed = 0
+    try:
+        from . import colbert_store
+
+        colbert_removed = colbert_store.remove_for_source(
+            sid,
+            identifiers=[
+                str(getattr(doc, "origin_url", "") or ""),
+                str(getattr(doc, "filename", "") or ""),
+            ],
+            project_id=getattr(doc, "project_id", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("kb delete: colbert cleanup skipped: %s", exc)
+
     store.delete(sid)
 
     # 融合升级批 6：统一失效协议（默认关）。删源后复核四层：chunk/KG/
@@ -106,6 +123,7 @@ def delete_kb_source(source_id: str) -> dict[str, Any]:
         "mentions_removed": mentions_removed,
         "links_removed": links_removed,
         "wiki_pages_touched": wiki_pages_touched,
+        "colbert_removed": colbert_removed,
     }
 
 
@@ -181,6 +199,7 @@ def _strip_wiki_source_ids(source_id: str) -> int:
                     source_ids=new_ids,
                     flags=flags,
                     replace_source_ids=True,
+                    project_id=row.project_id,
                 )
                 touched += 1
                 continue
@@ -195,6 +214,7 @@ def _strip_wiki_source_ids(source_id: str) -> int:
             source_ids=new_ids,
             flags=list(row.flags or []) + (["stale"] if not new_ids else []),
             replace_source_ids=True,
+            project_id=row.project_id,
         )
         touched += 1
     return touched
