@@ -91,7 +91,8 @@ services:
       # 默认 MiniLM（轻量）；bge-m3（多语言推荐，需 ~2GB 下载）。
       FORMUNEX_EMBEDDING_MODEL: ${FORMUNEX_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
       # Platform bearer auth (distinct from LLM vendor keys in Settings).
-      # Intranet lab default OFF. Production deployments default ON.
+      # Local-only default OFF (every published port in this file is loopback;
+      # see frontend/backend bindings). Production deployments default ON.
       FORMUNEX_API_AUTH_ENABLED: ${FORMUNEX_API_AUTH_ENABLED:-false}
       # The nginx in the frontend container is the one proxy in front of the API: rate-limit per real client, not per proxy.
       FORMUNEX_TRUSTED_PROXY_HOPS: ${FORMUNEX_TRUSTED_PROXY_HOPS:-1}
@@ -258,7 +259,16 @@ services:
       # Enter FORMUNEX_API_TOKEN via Settings → API 访问令牌 at runtime.
     restart: unless-stopped
     ports:
-      - "5173:80"
+      # Loopback by default, like backend/redis/kg: nginx proxies /api/ to the
+      # backend and FORMUNEX_API_AUTH_ENABLED defaults to off in this file, so
+      # publishing 5173 on every interface would hand the whole LAN the
+      # unauthenticated settings/ingest/dependency-install endpoints through
+      # the proxy, voiding the backend's loopback binding. Local use
+      # (http://localhost:5173, first-run wizard) is unaffected. Set
+      # FORMUNEX_FRONTEND_BIND=0.0.0.0 only together with
+      # FORMUNEX_API_AUTH_ENABLED=true and a FORMUNEX_API_TOKEN (or use
+      # docker-compose.prod.yml behind a TLS reverse proxy).
+      - "${FORMUNEX_FRONTEND_BIND:-127.0.0.1}:5173:80"
     depends_on:
       backend:
         condition: service_healthy

@@ -1,7 +1,13 @@
 # Host-network overlay for environments where Docker bridge/iptables is restricted.
 # Usage: docker compose -f docker-compose.yml -f docker-compose.host.yml up -d
 #
-# All services share the host network namespace; nginx listens on :5173.
+# All services share the host network namespace. Published listeners stay on
+# loopback (nginx 127.0.0.1:5173, backend 127.0.0.1:8000, redis 127.0.0.1:6379)
+# because API auth defaults off here: host networking has no port-publishing
+# layer to hide behind, so a 0.0.0.0 listener would expose the unauthenticated
+# API to the whole LAN. For deliberate LAN access, enable
+# FORMUNEX_API_AUTH_ENABLED + FORMUNEX_API_TOKEN first, then widen the
+# listen/bind addresses explicitly.
 
 services:
   redis:
@@ -12,9 +18,13 @@ services:
   backend:
     network_mode: host
     ports: !reset []
+    # Image CMD binds 0.0.0.0 (safe behind bridge port publishing); on the
+    # host network that is a direct LAN listener, so pin loopback here.
+    # nginx.host.conf proxies to 127.0.0.1:8000, so local use is unchanged.
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]
     environment:
       FORMUNEX_REDIS_URL: redis://127.0.0.1:6379/0
-      # Intranet host-network default OFF; ELN compose defaults ON.
+      # Local-only host-network default OFF (loopback listeners, see header).
       FORMUNEX_API_AUTH_ENABLED: ${FORMUNEX_API_AUTH_ENABLED:-false}
 
   worker:
