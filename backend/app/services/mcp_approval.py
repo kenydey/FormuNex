@@ -17,9 +17,11 @@ W0 语义（2026-10-27，深度审查修复单批）：
 - 墙钟：``requested_at`` / ``decided_at`` 是墙钟秒（``time.time()``），不再是
   单调时钟。单调时钟在进程 / 系统重启后重置，旧挂起行会算出负 age 而永不过期；
   墙钟下存量单调时钟行算出巨大 age，在决策点与求值点一律按过期处理，永不复活。
-- 作用域：block / ask 在任何作用域都生效（fail-closed）；allow 只在调用方归属
-  相符时生效——global / once 恒生效，session 要求调用带 session_id，project
-  要求调用带 project_id。无归属的调用对 session / project allow 一律走 ask。
+- 作用域：block / ask 在任何作用域都生效（fail-closed）；allow 只对批准时
+  绑定的主体生效（审计 08 P1-2）——session allow 只认 bound_session_id，
+  project allow 只认 bound_project_id，once 认绑定 session/project 且参数
+  摘要须与批准时一致，global 为管理员全局授权。存量未绑定（NULL）的
+  session / project / once allow 一律不放行、重新走 ask。
 - once 真消耗：once allow 在首次实际放行时从策略表删除，第二次同工具调用
   重新进入审批。
 - 挂起隔离：挂起请求按 (server, tool, session, project) 隔离；后一次调用不再
@@ -29,6 +31,7 @@ W0 语义（2026-10-27，深度审查修复单批）：
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -120,6 +123,14 @@ def _arguments_json(arguments: dict[str, Any] | None) -> str | None:
     return text
 
 
+def arguments_digest(arguments: dict[str, Any] | None) -> str:
+    """sha256 of the raw arguments (canonical JSON). Stored on the pending
+    request and copied onto a once policy: the grant covers the exact call
+    the approver saw, secret values included — only the hash is kept."""
+    text = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def load_arguments(raw: str | None) -> dict[str, Any] | None:
     """Stored (already redacted) arguments → dict; redacted again in case a row predates redaction."""
     if not raw:
@@ -136,7 +147,9 @@ def _norm(server_id: str, tool_name: str) -> tuple[str, str]:
 
 
 def _set_policy_in_session(
-    session: Session, server_id: str, tool_name: str, decision: str, scope: str, *, now: float
+    session: Session, server_id: str, tool_name: str, decision: str, scope: str, *, now: float,
+    bound_session_id: str | None = None, bound_project_id: str | None = None,
+    bound_actor_id: str | None = None, arguments_digest_value: str | None = None,
 ) -> None:
     expires_at = None
     if decision == "allow" and scope in ALLOW_TTL_S:
@@ -148,12 +161,20 @@ def _set_policy_in_session(
                 server_id=server_id, tool_name=tool_name, scope=scope,
                 decision=decision, created_at=now, updated_at=now,
                 expires_at=expires_at,
+                bound_session_id=bound_session_id, bound_project_id=bound_project_id,
+                bound_actor_id=bound_actor_id, arguments_digest=arguments_digest_value,
             )
         )
     else:
         row.decision = decision
         row.updated_at = now
         row.expires_at = expires_at
+        # Re-granting replaces the binding wholesale: the previous subject's
+        # allow must not survive under the new decision.
+        row.bound_session_id = bound_session_id
+        row.bound_project_id = bound_project_id
+        row.bound_actor_id = bound_actor_id
+        row.arguments_digest = arguments_digest_value
 
 
 def set_policy(
@@ -163,8 +184,15 @@ def set_policy(
     scope: str = "global",
     *,
     session_factory: sessionmaker[Session] | None = None,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    actor_id: str | None = None,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """写入一条策略。decision 非法或 scope 非法时抛 ValueError。"""
+    """写入一条策略。decision 非法或 scope 非法时抛 ValueError。
+
+    session/project allow 必须带对应绑定（session_id/project_id），否则
+    求值时 fail-closed；once allow 绑定 session/project 与 arguments 摘要。"""
     if decision not in DECISIONS:
         raise ValueError(f"decision 必须是 {DECISIONS} 之一，得到 {decision!r}")
     if scope not in SCOPES:
@@ -173,7 +201,12 @@ def set_policy(
     if not sid or not tool:
         raise ValueError("server_id / tool_name 不能为空")
     with commit_session(_session_factory(session_factory)) as session:
-        _set_policy_in_session(session, sid, tool, decision, scope, now=time.time())
+        _set_policy_in_session(
+            session, sid, tool, decision, scope, now=time.time(),
+            bound_session_id=session_id, bound_project_id=project_id,
+            bound_actor_id=actor_id,
+            arguments_digest_value=arguments_digest(arguments) if scope == "once" else None,
+        )
     return {"ok": True, "server_id": sid, "tool_name": tool, "scope": scope, "decision": decision}
 
 
@@ -250,6 +283,9 @@ def list_policies(
                 "updated_at": row.updated_at,
                 "expires_at": expiry,
                 "expired": expiry is not None and now >= expiry,
+                "bound_session_id": row.bound_session_id,
+                "bound_project_id": row.bound_project_id,
+                "bound_actor_id": row.bound_actor_id,
             })
         return out
 
@@ -355,19 +391,33 @@ def _can_decide(session: Session, row: McpApprovalRequestRow, actor: Actor) -> b
     return False
 
 
-def _applicable_allow(policies: dict[str, str], session_id: str | None, project_id: str | None) -> bool:
-    """Is there an allow policy that applies to this (attributed or not) call?
+def _applicable_allow_row(
+    row: McpToolPolicyRow, session_id: str | None, project_id: str | None,
+    digest: str,
+) -> bool:
+    """Does this allow row cover exactly this call? (Audit 08 P1-2.)
 
-    global / once always apply; session applies only to session-attributed calls,
-    project only to project-attributed calls. Block / ask are NOT gated here —
-    they stay scope-agnostic (fail-closed) and are checked before this.
+    global is the admin's platform-wide grant. session/project grants only
+    cover the bound session/project — another subject's call re-enters
+    approval instead of riding the grant for its whole TTL. once covers
+    only the bound session/project with byte-identical arguments. A NULL
+    binding (legacy row) never matches: fail-closed.
     """
-    if policies.get("global") == "allow" or policies.get("once") == "allow":
+    if row.decision != "allow":
+        return False
+    if row.scope == "global":
         return True
-    if session_id is not None and policies.get("session") == "allow":
-        return True
-    if project_id is not None and policies.get("project") == "allow":
-        return True
+    if row.scope == "session":
+        return row.bound_session_id is not None and row.bound_session_id == session_id
+    if row.scope == "project":
+        return row.bound_project_id is not None and row.bound_project_id == project_id
+    if row.scope == "once":
+        return (
+            row.bound_session_id == session_id
+            and row.bound_project_id == project_id
+            and row.arguments_digest is not None
+            and row.arguments_digest == digest
+        )
     return False
 
 
@@ -396,13 +446,22 @@ def evaluate_call(
     if not sid or not tool:
         return {"verdict": "deny", "reason": "invalid_tool_identity"}
     wall = time.time() if now is None else now
+    digest = arguments_digest(arguments)
     with commit_session(_session_factory(session_factory)) as session:
-        policies = _policies_in_session(session, sid, tool, now=wall)
-        vals = set(policies.values())
+        rows = [
+            row for row in session.execute(
+                select(McpToolPolicyRow).where(
+                    McpToolPolicyRow.server_id == sid, McpToolPolicyRow.tool_name == tool
+                )
+            ).scalars()
+            if _is_live(row, wall)
+        ]
+        vals = {row.decision for row in rows}
         if "block" in vals:
             _audit("policy_block", sid, tool)
             return {"verdict": "deny", "reason": "policy_block"}
-        if "ask" in vals or not _applicable_allow(policies, session_id, project_id):
+        applicable = [r for r in rows if _applicable_allow_row(r, session_id, project_id, digest)]
+        if "ask" in vals or not applicable:
             return _deny_for_approval(session, sid, tool, session_id, project_id, wall, arguments)
         # allow 路径：once 策略在此次放行中真消耗。Stage 1 / SR-050: the
         # old get-then-delete let two concurrent evaluations both see
@@ -412,13 +471,20 @@ def evaluate_call(
         # of riding a spent once-policy. Same SQL on SQLite and
         # PostgreSQL, no dialect branch; the PG window itself cannot be
         # reproduced in this sandbox, only the mechanism (rowcount).
-        if policies.get("once") == "allow":
+        once_row = next((r for r in applicable if r.scope == "once"), None)
+        if once_row is not None and not any(r.scope != "once" for r in applicable):
+            # Claim only the exact bound grant we matched: if a re-grant for
+            # another subject replaced it concurrently, rowcount is 0 and we
+            # fall through to approval instead of consuming their grant.
             claimed = session.execute(
                 delete(McpToolPolicyRow).where(
                     McpToolPolicyRow.server_id == sid,
                     McpToolPolicyRow.tool_name == tool,
                     McpToolPolicyRow.scope == "once",
                     McpToolPolicyRow.decision == "allow",
+                    McpToolPolicyRow.bound_session_id == session_id,
+                    McpToolPolicyRow.bound_project_id == project_id,
+                    McpToolPolicyRow.arguments_digest == digest,
                 )
             ).rowcount
             if claimed != 1:
@@ -440,6 +506,7 @@ def _deny_for_approval(session, sid, tool, session_id, project_id, wall, argumen
                 id=request_id, server_id=sid, tool_name=tool, session_id=session_id,
                 project_id=project_id, status="pending", requested_at=wall,
                 arguments_json=_arguments_json(arguments),
+                arguments_digest=arguments_digest(arguments),
             )
         )
         _audit("approval_required", sid, tool, request_id=request_id)
@@ -511,7 +578,13 @@ def decide_approval(
         row.status = "approved" if decision == "allow" else "denied"
         row.decided_at = wall
         if decision == "allow":
-            _set_policy_in_session(session, row.server_id, row.tool_name, "allow", scope, now=wall)
+            _set_policy_in_session(
+                session, row.server_id, row.tool_name, "allow", scope, now=wall,
+                bound_session_id=row.session_id if scope in ("session", "once") else None,
+                bound_project_id=row.project_id if scope in ("project", "once") else None,
+                bound_actor_id=actor.user_id if actor is not None else None,
+                arguments_digest_value=row.arguments_digest if scope == "once" else None,
+            )
         if actor is not None:
             hash_chain.append(
                 session, actor=actor.user_id, action="mcp.approval.decided",

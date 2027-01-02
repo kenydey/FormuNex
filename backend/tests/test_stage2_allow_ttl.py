@@ -62,8 +62,13 @@ def test_legacy_row_expires_from_created_at(sf):
     v = mcp_approval.evaluate_call(
         SID, TOOL, session_factory=sf, now=NOW, session_id="s1")
     assert v["verdict"] == "deny"
-    # A project allow created 1h ago (30d TTL) still grants.
-    _seed(sf, "project", created_at=NOW - 3600, expires_at=None)
+    # A bound project allow created 1h ago (30d TTL) still grants its project.
+    with sf() as session:
+        session.add(McpToolPolicyRow(
+            server_id=SID, tool_name=TOOL, scope="project", decision="allow",
+            created_at=NOW - 3600, updated_at=NOW - 3600, bound_project_id="p1",
+        ))
+        session.commit()
     v = mcp_approval.evaluate_call(
         SID, TOOL, session_factory=sf, now=NOW, project_id="p1")
     assert v["verdict"] == "allow"

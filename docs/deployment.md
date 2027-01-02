@@ -40,6 +40,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 
 ## 端口与凭据
 
+- **前端（5173）与后端（8000）默认只发布在 `127.0.0.1`**：基础 compose 鉴权默认关，nginx 又把 `/api/` 全量反代到后端，全网卡发布等于把未鉴权的设置/入库/依赖安装端点交给整个局域网。本机 `http://localhost:5173` 不受影响。确需局域网访问，先设 `FORMUNEX_API_AUTH_ENABLED=true` 并配置 `FORMUNEX_API_TOKEN`，再设 `FORMUNEX_FRONTEND_BIND=0.0.0.0`（host 网络 overlay 同理：nginx 与 uvicorn 均绑 loopback，放宽前先开鉴权）。
 - **Redis（6379）与 Neo4j（7474 / 7687）只发布在 `127.0.0.1`**：宿主机上的脚本照常可用，网络上的其他机器不能直连
   （Redis 没有密码，Neo4j 的默认密码在仓库里是公开的）。确需远程访问，请自行在防火墙 / 隧道后显式发布。
 - **Neo4j 密码走 `.env`**：在**第一次**启动 `kg` 之前设置 `FORMUNEX_NEO4J_PASSWORD`。Neo4j 只在初始化 `data/neo4j` 时读取它，

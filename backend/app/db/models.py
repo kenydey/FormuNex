@@ -1102,6 +1102,16 @@ class McpToolPolicyRow(Base):
     # legacy row, expiry computed from created_at + scope TTL at
     # evaluation time). Block/ask/once rows keep NULL.
     expires_at: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    # Audit 08 P1-2 (alembic 0098): an allow is bound to the subject it was
+    # granted for — session scope to bound_session_id, project scope to
+    # bound_project_id, once to both plus arguments_digest. NULL binding on
+    # a session/project allow (legacy row) never grants: fail-closed.
+    # bound_actor_id records who approved (audit; call-time actor is the
+    # chat session, so enforcement is via the session/project binding).
+    bound_session_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    bound_project_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    bound_actor_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    arguments_digest: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
 
 
 class McpApprovalRequestRow(Base):
@@ -1125,6 +1135,10 @@ class McpApprovalRequestRow(Base):
     requested_at: Mapped[float] = mapped_column(Float)
     decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     arguments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # sha256 of the raw arguments (arguments_json is redacted): copied onto
+    # a once policy at decide time so the grant only covers the exact call
+    # the approver saw. NULL on legacy rows -> once grant never matches.
+    arguments_digest: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
 
 
 # FormuNex domain tables live in sibling modules; importing them here registers

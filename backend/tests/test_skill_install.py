@@ -169,3 +169,11 @@ def test_cannot_overwrite_bundled(tmp_path, monkeypatch):
     md = GOOD_MD.replace("formula-method-notes", "literature-review")
     r = client.post("/api/skills/install/paste", json={"markdown": md, "dry_run": True})
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("bad_id", ["../../secret", "..\\secret", "/etc/passwd", "a" * 31, "A" * 32, ""])
+def test_pending_install_id_traversal_rejected(bad_id):
+    # Audit 08 P1-3: only uuid4().hex ids minted by _write_pending are valid.
+    with pytest.raises(FileNotFoundError):
+        si._load_pending(bad_id)
+    si._clear_pending(bad_id)  # must not unlink anything / raise

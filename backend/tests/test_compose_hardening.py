@@ -62,3 +62,23 @@ def test_the_radar_beat_process_is_opt_in():
     assert beat["profiles"] == ["radar"]  # a default `up` must not start a second scheduler
     assert "celery" in beat["command"] and " beat " in f" {beat['command']} "
     assert beat["healthcheck"] == {"disable": True}  # it would inherit the uvicorn probe it cannot pass
+
+
+def test_frontend_is_published_on_loopback_by_default():
+    # nginx proxies /api/ to the backend and the base file defaults API auth
+    # off, so a wildcard 5173 publish would expose the unauthenticated API
+    # to the LAN despite the backend's own loopback binding (audit F-01).
+    ports = _base()["services"]["frontend"].get("ports") or []
+    assert ports == ["${FORMUNEX_FRONTEND_BIND:-127.0.0.1}:5173:80"]
+
+
+def test_host_overlay_listeners_stay_on_loopback():
+    # Host networking has no port-publishing layer: nginx and uvicorn must
+    # bind loopback themselves while auth defaults off in the overlay.
+    # Text-level: the overlay uses compose's !reset tag, which yaml.safe_load
+    # cannot construct.
+    host = (REPO / "docker-compose.host.yml").read_text(encoding="utf-8")
+    assert '"--host", "127.0.0.1"' in host
+    nginx = (REPO / "frontend" / "nginx.host.conf").read_text(encoding="utf-8")
+    assert "listen 127.0.0.1:5173;" in nginx
+    assert "listen 5173;" not in nginx

@@ -135,3 +135,18 @@ def test_shell_command_warns_but_allows():
     )
     assert not prev.errors
     assert any("shell" in w.lower() or "-c" in w for w in prev.warnings)
+
+
+def test_pending_import_id_traversal_rejected(tmp_path, monkeypatch):
+    # Audit 08 P1-3: a traversal id must not read or delete a .json outside
+    # pending_dir (a forged servers payload would be blessed on confirm).
+    import pytest
+
+    outside = tmp_path / "forged.json"
+    outside.write_text('{"servers": []}', encoding="utf-8")
+    monkeypatch.setattr(mi, "pending_dir", lambda: tmp_path / "pending")
+    for bad_id in ("../forged", "..\\forged", "a" * 31, "A" * 32, ""):
+        with pytest.raises(FileNotFoundError):
+            mi._load_pending(bad_id)
+        mi._clear_pending(bad_id)
+    assert outside.is_file()

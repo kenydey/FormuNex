@@ -12,6 +12,7 @@ import collections
 import hashlib
 import json
 import logging
+import os
 import queue
 import re
 import subprocess
@@ -303,6 +304,28 @@ def _with_retry(
 _EOF: Any = object()
 
 
+# Audit 08 P1-1: a stdio MCP server is third-party code; inheriting the
+# whole process environment handed it every FORMUNEX_* API key and the JWT
+# secret. The child gets only what a runtime needs to start (PATH/HOME/
+# locale/temp + Windows essentials) plus the server's explicitly configured
+# ``env`` — anything else (proxy, CA bundle, vendor keys) must be named in
+# that server's config, where the admin can see it.
+_CHILD_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+    "USER", "LOGNAME",
+    # Windows: process creation / DLL lookup break without these.
+    "SystemRoot", "windir", "PATHEXT", "COMSPEC", "TEMP", "TMP",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMDATA",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+)
+
+
+def _child_env(configured: dict[str, Any] | None) -> dict[str, str]:
+    env = {k: os.environ[k] for k in _CHILD_ENV_ALLOWLIST if k in os.environ}
+    env.update({k: str(v) for k, v in (configured or {}).items()})
+    return env
+
+
 class _StdioSession:
     # B-5 修复（2026-09-28）：_request 的 timeout 原先形同虚设——阻塞式
     # stdout.readline() 在子进程不输出换行时永久阻塞，且全程持有 _lock，
@@ -331,10 +354,7 @@ class _StdioSession:
         self._stderr_drain: threading.Thread | None = None
 
     def start(self, timeout_s: float = 8.0) -> None:
-        import os
-
-        env = os.environ.copy()
-        env.update({k: str(v) for k, v in self.env.items()})
+        env = _child_env(self.env)
         self._proc = subprocess.Popen(
             [self.command, *self.args],
             stdin=subprocess.PIPE,
