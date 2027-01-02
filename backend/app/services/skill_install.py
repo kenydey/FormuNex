@@ -270,6 +270,18 @@ def review_skill_markdown(markdown: str, *, name_hint: str | None = None) -> Ski
     return preview
 
 
+# Audit 08 P1-3: pending ids are uuid4().hex minted by _write_pending; any
+# other shape is caller-supplied path traversal ("../../x" read/unlinked
+# arbitrary .json outside pending_dir). Validate before touching the FS.
+_PENDING_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _pending_path(install_id: str) -> Path | None:
+    if not _PENDING_ID_RE.fullmatch(str(install_id or "")):
+        return None
+    return pending_dir() / f"{install_id}.json"
+
+
 def _write_pending(payload: dict[str, Any]) -> str:
     pending_dir().mkdir(parents=True, exist_ok=True)
     install_id = uuid.uuid4().hex
@@ -280,15 +292,15 @@ def _write_pending(payload: dict[str, Any]) -> str:
 
 
 def _load_pending(install_id: str) -> dict[str, Any]:
-    path = pending_dir() / f"{install_id}.json"
-    if not path.is_file():
+    path = _pending_path(install_id)
+    if path is None or not path.is_file():
         raise FileNotFoundError("install_id 无效或已过期")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _clear_pending(install_id: str) -> None:
-    path = pending_dir() / f"{install_id}.json"
-    if path.is_file():
+    path = _pending_path(install_id)
+    if path is not None and path.is_file():
         path.unlink()
 
 
