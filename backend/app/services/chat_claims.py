@@ -105,11 +105,11 @@ def build_sourced_claims(
         by_id[e.identifier] = e
         if (e.identifier or "").startswith("kb:"):
             by_id[e.identifier[3:]] = e
-    cap = float(getattr(settings, "wiki_claim_confidence_cap", 1.0) or 1.0)
     for v in verified:
         chunk_ids = _indices_to_chunk_ids(v.evidence_indices, sources)
         status = _map_verdict(v.verdict)
         conf = 0.9 if status == "supported" else 0.4 if status == "weak" else 0.1
+        capped_by: str | None = None
         # QA-12 逃逸 A：supported 但 chunk_ids 为空（核验未给出任何证据
         # 下标）是无据支撑，不得拿 0.9，降级为 weak。
         if not chunk_ids and status == "supported":
@@ -120,16 +120,17 @@ def build_sourced_claims(
             )
             status = "weak"
             conf = 0.4
-        # QA-12 逃逸 B：封顶条件改为"全部已知来源均为 wiki 且至少一个
-        # 已知"（见 _wiki_only_sources）；未知标识不否决封顶，只记 warning，
-        # 否则任一不可解析的标识就能让整条封顶逃逸。
-        elif _wiki_only_sources(chunk_ids, by_id):
-            conf = min(conf, cap)
-        # 联网批 1：web-only 支撑封顶（仿 wiki 先例）；全部无日期 web
-        # 更严。混合 KB/web 不封顶（KB 支撑在场）。
-        web_cap = _web_only_cap(chunk_ids, by_id, settings)
-        if web_cap is not None:
-            conf = min(conf, web_cap)
+        else:
+            # 审核批 1（05-chat #5）：任一弱来源（wiki/web）参与且无强
+            # 来源（KB 等）在场时，按参与弱来源中最弱的封顶——wiki+web
+            # 混合不再双双逃逸；web+KB / wiki+KB 不封顶是既定决策
+            # （强支撑在场），保留。未知标识不否决封顶（QA-12 逃逸 B）。
+            cap, cap_source = _weak_source_cap(chunk_ids, by_id, settings)
+            if cap is not None and cap < conf:
+                conf = cap
+                # 显式标记封顶来源（#11）：notice 据此判定，不再用
+                # confidence 数值反推。封顶未实际压低置信度时不标记。
+                capped_by = cap_source
         out.append(
             SourcedClaim(
                 text=v.text,
@@ -144,6 +145,7 @@ def build_sourced_claims(
                 # （domain/chat_schemas.py 不在本波文件清单内）；pydantic
                 #  默认忽略多余字段，故此行在字段落地前静默不起效、落地后生效。
                 verifier=getattr(v, "verifier", None),
+                capped_by=capped_by,
             )
         )
     return out
@@ -328,26 +330,101 @@ def _wiki_only_sources(chunk_ids: list[str], by_id: dict[str, object]) -> bool:
     return all(is_wiki_evidence(e) for e in known)
 
 
+def _clamped_cap(value: object, default: float) -> float:
+    """封顶配置钳制（审核批 1，05-chat #5）：上下限 [0, 0.9]。
+
+    旧写法 ``float(cfg or default)`` 使显式配 0 变回默认、配 >0.9 使
+    封顶失效（supported 基线即 0.9）。显式 0 现在就是封顶到 0；缺失
+    （None）/非数值/NaN 才回退默认；超限钳到 0.9（等效不压低）。
+    """
+    if value is None:
+        raw = default
+    else:
+        try:
+            raw = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raw = default
+    if raw != raw:  # NaN
+        raw = default
+    return min(max(raw, 0.0), 0.9)
+
+
+def _weak_source_cap(
+    chunk_ids: list[str], by_id: dict[str, object], settings: Settings
+) -> tuple[float | None, str | None]:
+    """弱来源封顶（审核批 1，05-chat #5）：返回 (封顶值, 来源标记)。
+
+    已知支撑全部为弱来源（wiki 和/或 web）时，按参与弱来源中最弱的
+    封顶（wiki 封顶、web 封顶取 min；web 全部无日期时用更严的
+    undated 封顶）。任一强来源（KB 等非 wiki/web）在场则不封顶
+    （web+KB 不封顶是联网批 1 既定决策，wiki+KB 同理）。未知标识
+    不否决封顶，只记 warning（QA-12 逃逸 B）；空/全未知返回
+    (None, None)（无已知来源可判定）。
+    """
+    from .chat_web_search import is_web_evidence
+    from .wiki.retrieve import is_wiki_evidence
+
+    if not chunk_ids:
+        return None, None
+    known = [by_id[c] for c in chunk_ids if c in by_id]
+    unknown = [c for c in chunk_ids if c not in by_id]
+    if unknown:
+        logger.warning(
+            "weak-source cap: %d/%d claim sources unresolvable, "
+            "capping on known sources only: %r",
+            len(unknown),
+            len(chunk_ids),
+            unknown[:3],
+        )
+    if not known:
+        return None, None
+    wiki_known = [e for e in known if is_wiki_evidence(e)]
+    web_known = [e for e in known if is_web_evidence(e)]
+    if any(
+        not is_wiki_evidence(e) and not is_web_evidence(e) for e in known
+    ):
+        return None, None  # 强支撑在场，不封顶（既定决策）
+    caps: list[float] = []
+    labels: list[str] = []
+    if wiki_known:
+        caps.append(
+            _clamped_cap(
+                getattr(settings, "wiki_claim_confidence_cap", None), 1.0
+            )
+        )
+        labels.append("wiki")
+    if web_known:
+        if all(not getattr(e, "pub_date", None) for e in web_known):
+            caps.append(
+                _clamped_cap(
+                    getattr(
+                        settings, "web_claim_confidence_cap_undated", None
+                    ),
+                    0.5,
+                )
+            )
+        else:
+            caps.append(
+                _clamped_cap(
+                    getattr(settings, "web_claim_confidence_cap", None), 0.6
+                )
+            )
+        labels.append("web")
+    if not caps:
+        return None, None
+    return min(caps), "+".join(labels)
+
+
 def _web_only_cap(
     chunk_ids: list[str], by_id: dict[str, object], settings: Settings
 ) -> float | None:
     """联网批 1：claim 全部已知支撑为 web 时的置信度封顶，否则 None。
 
-    与 _wiki_only_sources 同构：未知标识不否决封顶（防逃逸），全未知或
-    空返回 None。全部 web 均无 pub_date 时用更严的 undated 封顶。
+    保留旧入口语义（仅 web-only）；wiki+web 混合封顶见
+    _weak_source_cap。封顶值经 _clamped_cap 钳制。
     """
-    from .chat_web_search import is_web_evidence
-
-    if not chunk_ids:
-        return None
-    known = [by_id[c] for c in chunk_ids if c in by_id]
-    if not known or not all(is_web_evidence(e) for e in known):
-        return None
-    if all(not getattr(e, "pub_date", None) for e in known):
-        return float(
-            getattr(settings, "web_claim_confidence_cap_undated", 0.5) or 0.5
-        )
-    return float(getattr(settings, "web_claim_confidence_cap", 0.6) or 0.6)
+    cap, source = _weak_source_cap(chunk_ids, by_id, settings)
+    return cap if source == "web" else None
 
 
 def _indices_to_chunk_ids(indices: list[int], sources: list[Evidence]) -> list[str]:

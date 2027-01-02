@@ -28,7 +28,10 @@ def test_structured_response(monkeypatch):
         source="patent",
         identifier="kb:s1#c2",
         title="防腐专利",
-        snippet="磷酸锌 15 wt%",
+        # 审核批 1：insufficient 计入拒答分子后，唯一论断须真 supported
+        # （旧 snippet 无"实施例 1"，离线判 insufficient）；本测试验
+        # structured plumbing，证据须能支撑 key_findings。
+        snippet="实施例 1：磷酸锌 15 wt%。",
         relevance=0.9,
     )
     fake = StructuredAnswerResponse(

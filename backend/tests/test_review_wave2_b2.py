@@ -584,8 +584,11 @@ def test_wiki_cap_notice_is_consumed_by_answer_gates():
         chat_abstention_threshold=0.5,
         wiki_claim_confidence_cap=0.6,
     )
+    # 审核批 1（05-chat #11）：notice 依据显式 capped_by 标记，不再用
+    # confidence 数值反推（web-only 封顶曾误报 wiki）。
     claim = SourcedClaim(
-        text="环氧耐蚀。", chunk_ids=["wiki:a"], confidence=0.6, status="supported",
+        text="环氧耐蚀。", chunk_ids=["wiki:a"], confidence=0.6,
+        status="supported", capped_by="wiki",
     )
     _answer, _claims, abstained, notices = chat_mod._apply_answer_gates(
         "q", "环氧耐蚀。", [_ev("kb:s1#c0")], [claim], [], settings,

@@ -225,7 +225,8 @@ def test_qa19_gate_denominator_unchanged():
         get_settings(),
     )
     assert abstained is True
-    assert "20 条论断中 11 条缺乏证据支撑" in answer
+    # 审核批 1：分子含 insufficient/conflicting，措辞改为"未获充分证据支撑"。
+    assert "20 条论断中 11 条未获充分证据支撑" in answer
     assert not [n for n in notices if n.get("code") == "claims_unverified"]
 
 

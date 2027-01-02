@@ -63,6 +63,10 @@ class SourcedClaim(BaseModel):
     raw_verdict: str | None = None
     # QA-17（wave 3）：判词来源 —— "offline-overlap"（词重叠启发式）或 "llm"。
     verifier: str | None = None
+    # 审核批 1（05-chat #5/#11）：置信度实际被弱来源封顶时显式标记封顶
+    # 来源（"wiki" / "web" / "wiki+web"），未被封顶为 None。notice 消费
+    # 此标记，不再用 confidence 数值反推（web-only 封顶曾误报 wiki）。
+    capped_by: str | None = None
 
 
 # chem = 化学模式（形态 B 批 0）：总闸 chat_chem_mode_enabled 默认关时
