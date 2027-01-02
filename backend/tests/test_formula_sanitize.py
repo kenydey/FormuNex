@@ -33,7 +33,15 @@ def test_fixes_lowercase():
 
 
 def test_strips_charge_markers():
-    assert sanitize_formula("Fe3+") == "Fe3"
+    # Audit D-02: the charge digit is not an atom count. The old
+    # expectation "Fe3" encoded the bug (3x molar mass).
+    assert sanitize_formula("Fe3+") == "Fe"
+    assert sanitize_formula("Ca2+") == "Ca"
+    assert sanitize_formula("SO42-") == "SO4"
+    assert sanitize_formula("NH4+") == "NH4"  # subscript kept, charge implicit
+    assert sanitize_formula("NO3-") == "NO3"
+    assert sanitize_formula("CO32-") == "CO3"
+    assert sanitize_formula("Cl-") == "Cl"
 
 
 def test_ambiguous_tokens_not_guessed():

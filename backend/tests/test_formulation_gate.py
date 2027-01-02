@@ -66,7 +66,7 @@ def test_enrich_ingredient_lookup_chemical_fallback():
     ing = Ingredient(name="Unknown chemical XYZ", role="additive", weight_pct=1.0)
     fake = {
         "query": "Unknown chemical XYZ",
-        "cas": "123-45-6",
+        "cas": "123-45-5",
         "zh_name": "未知化学品",
         "formula": "C2H6",
         "smiles": "CC",
@@ -76,7 +76,7 @@ def test_enrich_ingredient_lookup_chemical_fallback():
     }
     with patch("app.services.chemical_lookup.lookup_chemical", return_value=fake):
         out = enrich_ingredient(ing)
-    assert out.cas_no == "123-45-6"
+    assert out.cas_no == "123-45-5"
     assert out.zh_name == "未知化学品"
     assert out.smiles == "CC"
 
@@ -92,7 +92,7 @@ def test_enrich_rejects_invalid_cas_checksum():
     ing = Ingredient(name="Unknown chemical XYZ", role="additive", weight_pct=1.0, cas_no="12-34-5")
     fake = {
         "query": "Unknown chemical XYZ",
-        "cas": "123-45-6",
+        "cas": "123-45-5",
         "zh_name": "未知化学品",
         "formula": "C2H6",
         "smiles": "CC",
@@ -110,7 +110,7 @@ def test_enrich_rejects_invalid_cas_checksum():
                 )
             ]
         )
-    assert enriched[0].ingredients[0].cas_no == "123-45-6"
+    assert enriched[0].ingredients[0].cas_no == "123-45-5"
     assert any("校验失败" in w for w in warnings)
 
 
@@ -133,7 +133,7 @@ def test_enrich_component_full_lookup_fallback():
     comp = RecommendedFormulaComponent(name="Unknown chemical XYZ", weight_pct=1.0)
     fake = {
         "query": "Unknown chemical XYZ",
-        "cas": "123-45-6",
+        "cas": "123-45-5",
         "zh_name": "未知化学品",
         "formula": "C2H6",
         "smiles": "CC",
@@ -143,7 +143,7 @@ def test_enrich_component_full_lookup_fallback():
     }
     with patch("app.services.chemical_lookup.lookup_chemical", return_value=fake):
         out = enrich_component(comp)
-    assert out.cas_no == "123-45-6"
+    assert out.cas_no == "123-45-5"
     assert out.zh_name == "未知化学品"
     assert out.smiles == "CC"
     assert out.mf == "C2H6"
@@ -154,3 +154,50 @@ def test_ipda_cas_from_catalog_without_gateway():
     ing = enrich_ingredient(Ingredient(name="Isophorone diamine (IPDA)", role="hardener", weight_pct=20))
     assert ing.cas_no == "2855-13-2"
     assert ing.zh_name == "异佛尔酮二胺"
+
+
+# ── Audit D-04/D-05 ─────────────────────────────────────────────────────────
+
+
+def test_invalid_cas_is_cleared_not_retained_offline():
+    # D-04: warning said 已忽略 but the invalid CAS stayed on the ingredient.
+    ing = Ingredient(
+        name="Unknown chemical XYZ", role="additive", weight_pct=1.0, cas_no="123-45-6"
+    )
+    out = enrich_ingredient(ing, network=False)
+    assert out.cas_no is None
+
+
+def test_invalid_cas_is_cleared_on_component():
+    comp = RecommendedFormulaComponent(
+        name="Unknown chemical XYZ", weight_pct=1.0, cas_no="123-45-6"
+    )
+    out = enrich_component(comp, network=False)
+    assert out.cas_no == ""
+
+
+def test_lookup_hit_with_invalid_cas_is_not_adopted():
+    ing = Ingredient(name="Unknown chemical XYZ", role="additive", weight_pct=1.0)
+    fake = {"cas": "123-45-6", "zh_name": "未知化学品", "found": True}
+    with patch("app.services.chemical_lookup.lookup_chemical", return_value=fake):
+        out = enrich_ingredient(ing)
+    assert out.cas_no is None
+    assert out.zh_name == "未知化学品"  # other fields still fill
+
+
+def test_network_false_never_calls_chemtools_or_lookup():
+    # D-05: chemtools gap-fill ignored network=False and touched PubChem.
+    ing = Ingredient(name="Unknown chemical XYZ", role="additive", weight_pct=1.0)
+    with (
+        patch("app.services.chemtools.gateway_enabled", return_value=True) as gw,
+        patch("app.services.chemtools.name_to_cas", return_value="123-45-5") as n2c,
+        patch("app.services.chemtools.name_to_smiles", return_value="CC") as n2s,
+        patch("app.services.chemical_lookup.lookup_chemical") as lookup,
+    ):
+        out = enrich_ingredient(ing, network=False)
+    gw.assert_not_called()
+    n2c.assert_not_called()
+    n2s.assert_not_called()
+    lookup.assert_not_called()
+    assert out.cas_no is None
+    assert out.smiles is None
