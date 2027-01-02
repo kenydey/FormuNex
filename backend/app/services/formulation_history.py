@@ -212,6 +212,31 @@ class FormulationHistoryStore:
             # 静默建新谱系，调用方以为是分支、实际成了新根。
             if parent_version_id and parent is None:
                 raise ValueError(f"父版本 {parent_version_id} 不存在")
+            # Audit F1 (parallel path): a lineage/parent belonging to
+            # another project must not accept this project's revision —
+            # the frontend name+domain lookup is project-scoped now, and
+            # the store enforces the same boundary for direct API callers.
+            # Unscoped (NULL-project) lineages stay claimable, matching
+            # find_lineages(include_unscoped=True); a missing project_id
+            # inherits the lineage's project instead of writing NULL.
+            project_id = (project_id or "").strip() or None
+            if parent is not None and lineage_id and lineage_id != parent.lineage_id:
+                raise ValueError("lineage_id 与父版本所属谱系不一致")
+            lineage_projects: set[str] = set()
+            if parent is not None:
+                if parent.project_id:
+                    lineage_projects.add(parent.project_id)
+            elif lineage_id:
+                lineage_projects = {
+                    pid for (pid,) in session.query(FormulationVersion.project_id)
+                    .filter(FormulationVersion.lineage_id == lineage_id)
+                    .all() if pid
+                }
+            if lineage_projects:
+                if project_id and lineage_projects - {project_id}:
+                    raise ValueError("配方谱系属于其他项目，不能在此项目下保存新版本")
+                if not project_id and len(lineage_projects) == 1:
+                    project_id = next(iter(lineage_projects))
             if parent is not None:
                 lineage = parent.lineage_id
                 parent_id = parent.id

@@ -8,7 +8,7 @@ import "@/app/i18n";
 
 const call = vi.fn();
 vi.mock("@/api/client", () => ({ call: (...a: unknown[]) => call(...a), download: vi.fn(), ApiError: class extends Error {} }));
-vi.mock("@/app/session", () => ({ useSession: () => ({ can: () => true }) }));
+vi.mock("@/app/session", () => ({ useSession: () => ({ can: () => true, me: { username: "alice" } }) }));
 vi.mock("@/shared/Chart", () => ({ Chart: () => <div data-testid="chart" /> }));
 vi.mock("@/app/store", () => ({ useUi: (sel: (s: { projectId: string | null; theme: string }) => unknown) => sel({ projectId: "p1", theme: "light" }) }));
 
@@ -70,5 +70,37 @@ describe("ExperimentDetailPage", () => {
     expect(await screen.findByText("9.1")).toBeInTheDocument();
     expect(call).toHaveBeenCalledWith("GET", "/api/experiments/42");
     expect(call).not.toHaveBeenCalledWith("GET", expect.stringContaining("limit=1000"));
+  });
+});
+
+describe("VersionHistory lineage reconnect (audit F1)", () => {
+  it("scopes the name+domain lookup to the current project and saves as the real author", async () => {
+    const versions = [
+      { id: "a", lineage_id: "L1", version: 1, parent_version_id: null, name: "Epoxy", domain: "anticorrosion_coating", change_summary: "first", created_by: "alice", created_at: null, project_id: "p1" },
+      { id: "b", lineage_id: "L1", version: 2, parent_version_id: "a", name: "Epoxy", domain: "anticorrosion_coating", change_summary: "branch", created_by: "alice", created_at: null, project_id: "p1" },
+    ];
+    call.mockImplementation((m: string, p?: string) => {
+      const path = String(p ?? "");
+      if (m === "POST" && path === "/api/formulations/versions")
+        return Promise.resolve({ id: "c", lineage_id: "L1", version: 3 });
+      if (path.startsWith("/api/formulations/versions?"))
+        return Promise.resolve([{ lineage_id: "L1", versions }]);
+      if (path === "/api/formulations/versions/L1")
+        return Promise.resolve({ lineage_id: "L1", versions });
+      return Promise.resolve(null);
+    });
+    const { VersionHistory } = await import("./VersionHistory");
+    const formulation = { name: "Epoxy", domain: "anticorrosion_coating",
+      ingredients: [{ name: "Epoxy", role: "resin", weight_pct: 100 }] };
+    wrap("/lab/leaderboard", "/lab/leaderboard", <VersionHistory formulation={formulation} />);
+    expect(await screen.findByText("branch")).toBeInTheDocument();
+    // The reconnect query carries the current project (mock store: p1),
+    // never a bare name+domain global match.
+    expect(call).toHaveBeenCalledWith("GET",
+      "/api/formulations/versions?name=Epoxy&domain=anticorrosion_coating&limit=1&project_id=p1");
+    screen.getByRole("button", { name: "保存为新版本" }).click();
+    await waitFor(() => expect(call).toHaveBeenCalledWith("POST", "/api/formulations/versions",
+      expect.objectContaining({ lineage_id: "L1", parent_version_id: "b",
+        created_by: "alice", project_id: "p1" })));
   });
 });

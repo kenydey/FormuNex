@@ -191,6 +191,16 @@ export function versionTree(versions: FormulationVersion[]): TreeNode[] {
   return roots;
 }
 
+/** Branch head a new revision should parent onto: a leaf (no child in the
+ * list) with the highest version number. The list's last row is not
+ * necessarily a leaf once the lineage has branched (audit F1). */
+export function branchHead(versions: FormulationVersion[]): FormulationVersion | undefined {
+  if (!versions.length) return undefined;
+  const referenced = new Set(versions.map((v) => v.parent_version_id).filter(Boolean));
+  const leaves = versions.filter((v) => !referenced.has(v.id));
+  return (leaves.length ? leaves : versions).reduce((a, b) => (b.version > a.version ? b : a));
+}
+
 /** The revision a version should be diffed against: its parent, else the previous version number. */
 export function previousVersion(versions: FormulationVersion[], v: FormulationVersion): FormulationVersion | undefined {
   return (v.parent_version_id ? versions.find((x) => x.id === v.parent_version_id) : undefined)
