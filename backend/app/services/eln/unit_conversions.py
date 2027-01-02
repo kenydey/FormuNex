@@ -11,8 +11,9 @@ value * factor``); temperature is affine and handled explicitly.
 ``convert_unit`` returns None for an unknown pair — the caller turns
 that into the remedial error, it never guesses a factor.
 
-Supported dimensions: temperature (°C/°F/K), mass concentration
-(g/L family), length (m family), mass (g family), volume (L family),
+Supported dimensions: temperature (°C/°F/K), mass concentration /
+density (g/L family, incl. kg/m³ and g/cm³ — the same mass-per-volume
+dimension), length (m family), mass (g family), volume (L family),
 viscosity (Pa·s family) and time (s family). Dimensionless values
 (%, pH) convert only to themselves: a % arriving as a fraction, or a
 pH arriving in any other unit, is unconvertible by design.
@@ -21,7 +22,11 @@ from __future__ import annotations
 
 # dimension -> unit -> factor to the dimension's base unit.
 _LINEAR: dict[str, dict[str, float]] = {
-    "concentration": {"g/L": 1.0, "mg/L": 1e-3, "µg/L": 1e-6, "ng/L": 1e-9},
+    # 1 kg/m³ == 1 g/L; 1 g/cm³ == 1 g/mL == 1 kg/L == 1000 g/L (PLM-01:
+    # density specs in g/cm³ against QC recorded in kg/m³ must convert,
+    # not silently compare bare numbers).
+    "concentration": {"g/L": 1.0, "mg/L": 1e-3, "µg/L": 1e-6, "ng/L": 1e-9,
+                      "kg/m³": 1.0, "g/cm³": 1e3, "g/mL": 1e3, "kg/L": 1e3, "mg/mL": 1.0},
     "length": {"m": 1.0, "cm": 1e-2, "mm": 1e-3, "µm": 1e-6, "nm": 1e-9},
     "mass": {"g": 1.0, "kg": 1e3, "mg": 1e-3, "µg": 1e-6, "ng": 1e-9},
     "volume": {"L": 1.0, "mL": 1e-3, "µL": 1e-6},
@@ -47,6 +52,11 @@ _ALIASES = {
     "ug/l": "µg/L",
     "ng/l": "ng/L",
     "ug/L": "µg/L",
+    "kg/m3": "kg/m³",
+    "g/cm3": "g/cm³",
+    "g/ml": "g/mL",
+    "kg/l": "kg/L",
+    "mg/ml": "mg/mL",
 }
 
 

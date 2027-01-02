@@ -7,6 +7,21 @@ result is first rounded to the specification's precision with the standard's
 rule (round half to even — 四舍六入五成双). Limits are inclusive.
 
 A COA with any FAIL or missing result is not issuable.
+
+Unit discipline (PLM-01): when both the specification and the result
+declare a unit and they differ, the result is converted into the
+specification unit before comparison (same conversion table and
+fail-closed rule as release gate G3); an unconvertible pair is
+NO_DATA, never a bare-number PASS. A result with no recorded unit
+keeps the legacy contract — it is read in the specification unit
+(QC rows predate mandatory units) — as does a specification with no
+declared unit.
+
+Criterion discipline (PLM-02): a specification with no min, no max
+and no qualitative text has nothing to judge against — a target value
+alone is not a limit (no tolerance is defined for it). Such an item
+is NO_DATA with a warning, never PASS, so it cannot pad a COA into
+an issuable overall PASS.
 """
 from __future__ import annotations
 
@@ -14,6 +29,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Any
 
+from ...eln.unit_conversions import convert_unit, normalize_unit
 from .common import DocumentContent, t
 
 
@@ -52,6 +68,11 @@ class SpecItem:
     # 注意：必须放在字段列表末尾——位置参数构造 SpecItem(metric, label, unit, method, min, max, ...)
     # 是既有调用约定，中间插入会错位。
     test_method_standard: str = ""
+    # PLM-02: target value carried by derived release_specs / TS indicators.
+    # It is shown for reference but is NOT a judgement limit (see module
+    # docstring); accepting it also stops SpecItem(**derived_spec) crashing
+    # on the unexpected ``target`` key.
+    target: float | None = None
 
 
 @dataclass
@@ -61,39 +82,86 @@ class ResultItem:
     value_text: str | None = None
     conforms: bool | None = None  # for qualitative requirements, judged by the analyst
     measurement_id: str | None = None
+    # PLM-01: the unit the value was measured in. At the end of the field
+    # list so positional construction keeps its meaning. "" = not recorded
+    # (legacy rows), read in the specification unit — see module docstring.
+    unit: str = ""
+
+
+def _judge_detail(spec: SpecItem, result: ResultItem | None) -> tuple[str, str, str | None]:
+    """(verdict, shown value, warning). Verdicts: PASS | FAIL | NO_DATA.
+
+    The warning names why a present result could not be judged (unit
+    mismatch), so build_coa can surface it instead of a silent NO_DATA.
+    """
+    # PLM-02: no min/max and no qualitative text = no criterion. A target
+    # alone defines no tolerance, so even a result exactly on target (or
+    # an analyst's conforms=True with no stated requirement) is NO_DATA.
+    if spec.min is None and spec.max is None and not (spec.text or "").strip():
+        if result is None or (result.value is None and result.value_text in (None, "")
+                              and result.conforms is None):
+            shown = "—"
+        elif result.value is not None:
+            shown = f"{result.value:g}" + (f" {result.unit}" if result.unit else "")
+        else:
+            shown = result.value_text or ("符合" if result.conforms else "不符合")
+        detail = f"（仅目标值 {spec.target:g}，无 min/max/text）" if spec.target is not None \
+            else "（无 min/max/text）"
+        return "NO_DATA", shown, (
+            f"指标 {spec.label or spec.metric}：规格未设定判定限值{detail}，不能判定（NO_DATA）")
+    if result is None or (result.value is None and result.value_text in (None, "") and result.conforms is None):
+        return "NO_DATA", "—", None
+    if (spec.text or "").strip() and spec.min is None and spec.max is None:
+        if result.conforms is None:
+            return "NO_DATA", result.value_text or "—", None
+        return (("PASS" if result.conforms else "FAIL"),
+                (result.value_text or ("符合" if result.conforms else "不符合")), None)
+    if result.value is None:
+        return "NO_DATA", result.value_text or "—", None
+    value = result.value
+    # PLM-01: reconcile units before comparing bare numbers. Both sides
+    # must declare a unit (gate G3 semantics); differing units convert,
+    # unconvertible units are NO_DATA with an explicit warning.
+    if normalize_unit(spec.unit) and normalize_unit(result.unit) \
+            and normalize_unit(spec.unit) != normalize_unit(result.unit):
+        converted = convert_unit(result.value, result.unit, spec.unit)
+        if converted is None:
+            shown = f"{result.value:g} {result.unit}"
+            return "NO_DATA", shown, (
+                f"指标 {spec.label or spec.metric}：实测单位 {result.unit} 与规格单位 {spec.unit} "
+                "无法换算，不能判定（NO_DATA）")
+        value = converted
+    if spec.comparison == "rounded":
+        d = spec.decimals if spec.decimals is not None else _decimals(spec.min, spec.max)
+        v = round_gbt8170(value, d)
+        shown = str(v)
+        ok = (spec.min is None or v >= Decimal(str(spec.min))) and (spec.max is None or v <= Decimal(str(spec.max)))
+    else:
+        v = Decimal(str(value))
+        shown = f"{value:g}"
+        ok = (spec.min is None or v >= Decimal(str(spec.min))) and (spec.max is None or v <= Decimal(str(spec.max)))
+    return ("PASS" if ok else "FAIL"), shown, None
 
 
 def judge(spec: SpecItem, result: ResultItem | None) -> tuple[str, str]:
     """Return (verdict, shown value). Verdicts: PASS | FAIL | NO_DATA."""
-    if result is None or (result.value is None and result.value_text in (None, "") and result.conforms is None):
-        return "NO_DATA", "—"
-    if spec.text is not None and spec.min is None and spec.max is None:
-        if result.conforms is None:
-            return "NO_DATA", result.value_text or "—"
-        return ("PASS" if result.conforms else "FAIL"), (result.value_text or ("符合" if result.conforms else "不符合"))
-    if result.value is None:
-        return "NO_DATA", result.value_text or "—"
-    if spec.comparison == "rounded":
-        d = spec.decimals if spec.decimals is not None else _decimals(spec.min, spec.max)
-        v = round_gbt8170(result.value, d)
-        shown = str(v)
-        ok = (spec.min is None or v >= Decimal(str(spec.min))) and (spec.max is None or v <= Decimal(str(spec.max)))
-    else:
-        v = Decimal(str(result.value))
-        shown = f"{result.value:g}"
-        ok = (spec.min is None or v >= Decimal(str(spec.min))) and (spec.max is None or v <= Decimal(str(spec.max)))
-    return ("PASS" if ok else "FAIL"), shown
+    verdict, shown, _warning = _judge_detail(spec, result)
+    return verdict, shown
 
 
 def _requirement(spec: SpecItem, lang: str) -> str:
-    if spec.text is not None and spec.min is None and spec.max is None:
-        return spec.text
+    if (spec.text or "").strip() and spec.min is None and spec.max is None:
+        return spec.text or "—"
     if spec.min is not None and spec.max is not None:
         return f"{spec.min:g} ~ {spec.max:g}"
     if spec.min is not None:
         return f"≥ {spec.min:g}"
     if spec.max is not None:
         return f"≤ {spec.max:g}"
+    if spec.target is not None:
+        # PLM-02: visible as a target, explicitly not a judgement limit.
+        return t(lang, f"{spec.target:g}（目标值，无判定限值）",
+                 f"{spec.target:g} (target only, no judgement limit)")
     return "—"
 
 
@@ -127,7 +195,9 @@ def build_coa(ctx: CoaContext) -> dict:
     by_metric = {r.metric: r for r in ctx.results}
     rows, verdicts = [], []
     for spec in ctx.specs:
-        verdict, shown = judge(spec, by_metric.get(spec.metric))
+        verdict, shown, warning = _judge_detail(spec, by_metric.get(spec.metric))
+        if warning:
+            doc.warnings.append(warning)
         verdicts.append(verdict)
         rows.append([spec.label or spec.metric, spec.unit, _requirement(spec, lang), shown,
                      {"PASS": t(lang, "合格", "PASS"), "FAIL": t(lang, "不合格", "FAIL"),
