@@ -728,6 +728,10 @@ def save_formulation_version(body: SaveVersionRequest) -> VersionView:
             created_by=body.created_by,
             project_id=body.project_id,
         )
+    except ValueError as exc:
+        # Audit F1 / P3-C18: unknown parent, lineage/parent mismatch and
+        # cross-project lineage appends are caller errors, not 500s.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         log.exception("save formulation version failed")
         raise HTTPException(status_code=500, detail="配方版本保存失败") from exc

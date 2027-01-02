@@ -11,7 +11,7 @@ import { Chart } from "@/shared/Chart";
 import { ErrorAlert, errorText } from "@/shared/feedback";
 import { fx } from "./api";
 import { useSession } from "@/app/session";
-import { previousVersion, versionTree } from "./logic";
+import { branchHead, previousVersion, versionTree } from "./logic";
 import type { Formulation, FormulationVersion, IngredientChange, Lineage, VersionDiff } from "./types";
 
 export function useMetricLabel() {
@@ -88,20 +88,23 @@ export function VersionHistory({ lineageId, formulation, onLineage, onOpenVersio
   lineageId?: string | null; formulation?: Formulation; onLineage?: (l: { lineage_id: string; parent: string }) => void; onOpenVersion?: (versionId: string) => void;
 }) {
   const { t } = useTranslation();
-  const { can } = useSession();
+  const { can, me } = useSession();
   const { message } = App.useApp();
   const qc = useQueryClient();
   const projectId = useUi((s) => s.projectId);
   const [view, setView] = useState<"list" | "graph">("list");
   const [note, setNote] = useState("");
   const [pair, setPair] = useState<[string, string] | null>(null);
-  const key = ["formulation", "lineage", lineageId ?? `${formulation?.name}|${formulation?.domain}`];
+  // Audit F1: name+domain reconnect is scoped to the current project
+  // (and disabled without one) — a global match could show/append to
+  // another project's lineage.
+  const key = ["formulation", "lineage", lineageId ?? `${projectId ?? ""}|${formulation?.name}|${formulation?.domain}`];
   const lineage = useQuery({
     queryKey: key,
-    enabled: !!lineageId || !!formulation?.name,
+    enabled: !!lineageId || (!!formulation?.name && !!projectId),
     queryFn: async (): Promise<Lineage | null> => {
       if (lineageId) return fx.lineage(lineageId);
-      const found = await fx.findLineages(formulation!.name, formulation!.domain, 1);
+      const found = await fx.findLineages(formulation!.name, formulation!.domain, 1, projectId);
       if (!found.length) return null;
       try { return await fx.lineage(found[0].lineage_id); } catch { return found[0]; }
     },
@@ -111,7 +114,8 @@ export function VersionHistory({ lineageId, formulation, onLineage, onOpenVersio
   const save = useMutation({
     mutationFn: () => fx.saveVersion({
       formulation: formulation!, lineage_id: lineage.data?.lineage_id ?? null,
-      parent_version_id: versions.length ? versions[versions.length - 1].id : null, change_summary: note.trim(), project_id: projectId,
+      parent_version_id: branchHead(versions)?.id ?? null, change_summary: note.trim(),
+      created_by: me?.username ?? "", project_id: projectId,
     }),
     onSuccess: (out) => {
       setNote("");

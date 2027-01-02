@@ -134,14 +134,22 @@ def dispatch_plan(session: Session, plan_id: str, *, metrics: list[Any], user_id
     plan = doe_plan_store.load(session, plan_id)
     if plan is None:
         raise LabError("DOE 计划不存在")
+    # Audit N-02: the plan's stored project is authoritative. A request
+    # naming a different project must not move another project's runs into
+    # its own lab tasks (factors leak in the response and the foreign plan
+    # is advanced to ``active``). Legacy NULL-project plans keep the old
+    # claim-by-request behaviour; scoped plans reject any mismatch.
+    row = session.get(DOEPlanRow, plan_id)
+    plan_project_id = (row.project_id if row is not None else None) or None
+    requested_project_id = str(project_id).strip() if project_id else None
+    if plan_project_id and requested_project_id and requested_project_id != plan_project_id:
+        raise LabForbidden("DOE 计划属于其他项目，不能下发到当前项目")
     # P1-2 tightening: the task's project comes from the request, falling
     # back to the stored plan's project (plans are project-scoped since
     # 0077). Neither present means the dispatch cannot be scoped: fail
     # closed rather than creating project-less tasks.
-    if not project_id or not str(project_id).strip():
-        row = session.get(DOEPlanRow, plan_id)
-        project_id = (row.project_id if row is not None else None) or None
-    if not project_id or not str(project_id).strip():
+    project_id = requested_project_id or plan_project_id
+    if not project_id:
         raise LabError("下发 lab 任务必须提供 project_id（请求或 DOE 计划均未带项目）")
     domain = domain or (plan.domain.value if plan.domain else None)
     if not domain:

@@ -50,6 +50,14 @@ def _task_project_id(session, task_id: str) -> str | None:
     return task.project_id if task is not None else None
 
 
+def _plan_project_id(session, plan_id: str) -> str | None:
+    """Project owning a stored DOE plan (None when missing / legacy unscoped)."""
+    from ..db.models import DOEPlanRow
+
+    row = session.get(DOEPlanRow, plan_id)
+    return row.project_id if row is not None else None
+
+
 def _require_task_scoped(user: CurrentUser, session, permission: str, task_id: str) -> None:
     """Permission check scoped to the task's project. A missing task maps to
     the global check — the service then raises its usual 422, as before."""
@@ -249,8 +257,13 @@ def dispatch_plan(body: DispatchIn, user: CurrentUser = Depends(current_user)) -
     """One lab task (+ sample + experiment record) per run of a stored DOE plan; idempotent per run."""
     from ..services.lab import tasks
 
-    user.require("doe.write", body.project_id)
     with _session() as session:
+        # Audit N-02: authorise against the effective project. Checking only
+        # ``body.project_id`` let a caller omit it and fall back to the
+        # plan's (foreign) project in the service, or name their own
+        # project while dispatching another project's plan (the service
+        # now rejects that mismatch; this check scopes the omission path).
+        user.require("doe.write", body.project_id or _plan_project_id(session, body.doe_plan_id))
         out = _call(session, tasks.dispatch_plan, body.doe_plan_id, metrics=body.metrics, user_id=user.id,
                     domain=body.domain, project_id=body.project_id, predictions=body.predictions,
                     assignee_id=body.assignee_id, include_infeasible=body.include_infeasible, due_at=body.due_at)

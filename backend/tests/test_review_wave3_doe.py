@@ -149,12 +149,16 @@ def test_d6_8_load_prior_measurements_passes_measured_only(monkeypatch):
     class _StubRegistry:
         def records_for(self, domain, project_id="", *, measured_only=False):
             seen["measured_only"] = measured_only
-            return [_rec("m", measured={"salt_spray_hours": 500.0})]
+            seen["project_id"] = project_id
+            return [_rec("m", measured={"salt_spray_hours": 500.0}, project_id="proj-1")]
 
     monkeypatch.setattr(training_mod, "registry", _StubRegistry())
-    req = SimpleNamespace(domain=ProductDomain.anticorrosion_coating, project_id="")
+    # Audit N-01: a project-less requirement is a cold start; the measured_only
+    # pass-through is exercised on the project-scoped path.
+    req = SimpleNamespace(domain=ProductDomain.anticorrosion_coating, project_id="proj-1")
     assert [r.label for r in svc.load_prior_measurements(req)] == ["m"]
     assert seen["measured_only"] is True
+    assert seen["project_id"] == "proj-1"
 
 
 def test_d6_8_cycle_runs_measured_count_uses_measured_only(monkeypatch, tmp_path):

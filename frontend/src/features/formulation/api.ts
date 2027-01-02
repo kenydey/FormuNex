@@ -46,8 +46,15 @@ export const fx = {
   setRowTags: (c: number | string, r: number | string, tags: string[]) => call<WorkbenchRow>("PUT", `${row(c, r)}/tags`, { tags }),
   setRowNote: (c: number | string, r: number | string, note: string | null) => call<WorkbenchRow>("PUT", `${row(c, r)}/note`, { note }),
 
-  findLineages: (name = "", domain = "", limit = 50) =>
-    call<Lineage[]>("GET", `/api/formulations/versions?${new URLSearchParams({ name, domain, limit: String(limit) })}`),
+  // Audit F1: reconnecting a formulation to its lineage by name+domain
+  // must be project-scoped — a global match can attach the save to
+  // another project's lineage. ``projectId`` omitted only for the
+  // deliberate all-lineages list page.
+  findLineages: (name = "", domain = "", limit = 50, projectId?: string | null) => {
+    const qs = new URLSearchParams({ name, domain, limit: String(limit) });
+    if (projectId) qs.set("project_id", projectId);
+    return call<Lineage[]>("GET", `/api/formulations/versions?${qs}`);
+  },
   lineage: (id: string) => call<Lineage>("GET", `/api/formulations/versions/${enc(id)}`),
   versionDetail: (id: string) => call<{ id: string; lineage_id: string; name: string; version: number; snapshot: Partial<Formulation> }>(
     "GET", `/api/formulations/versions/detail/${enc(id)}`),
