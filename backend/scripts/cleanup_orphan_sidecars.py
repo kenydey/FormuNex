@@ -6,11 +6,15 @@ UUID 落键。旧 sha256 键的文件没有任何读者会打开（load_tables(d
 
 用法（仓库根）：
     .venv/bin/python backend/scripts/cleanup_orphan_sidecars.py        # 只列出
-    .venv/bin/python backend/scripts/cleanup_orphan_sidecars.py --delete  # 删除
+    .venv/bin/python backend/scripts/cleanup_orphan_sidecars.py --delete  # 删除（需输入 YES 确认）
 
-只删满足以下全部条件的文件：
-  - 文件名不是合法的 SourceDocument UUID 格式，且
-  - data/source_tables/<stem>.json 在 source_documents 表中无对应行。
+孤儿判定：data/source_tables/<stem>.json 的 stem 在 source_documents 表中
+无对应行（旧 sha256 键，以及 UUID 键但行已删除，两者读者都打不开）。
+
+删除护栏（审计 13 F-02）：
+  - --delete 必须输入 YES 二次确认（或显式 --yes）；
+  - DB 中 source_documents 为空集时拒绝删除——指错库/空库会把全部
+    sidecar 判成孤儿。确属空库清理时加 --allow-empty-db。
 """
 from __future__ import annotations
 
@@ -19,7 +23,8 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# backend/（含 app 包），不是仓库根：从任意 cwd 运行都能 import app。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # v7: 默认改为脚本相对路径的 backend/data/source_tables（后端实际写入位置），
 # 此前 ./data/source_tables 从仓库根运行时是错的目录。
@@ -38,6 +43,9 @@ def _is_uuidish(stem: str) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description="列出/删除孤儿表格 sidecar")
     ap.add_argument("--delete", action="store_true", help="实际删除（默认只列出）")
+    ap.add_argument("--yes", action="store_true", help="跳过 YES 输入确认（脚本化调用；空集护栏仍生效）")
+    ap.add_argument("--allow-empty-db", action="store_true",
+                    help="DB 中无 source_documents 时仍允许删除（默认拒绝，防指错库删全部）")
     ap.add_argument("--db", default=None, help="SQLite 路径（默认 backend/data/formunex.db）")
     args = ap.parse_args()
 
@@ -66,13 +74,25 @@ def main() -> int:
         orphans.append(path)
 
     legacy = [p for p in orphans if not _is_uuidish(p.stem)]
+    print(f"tables dir: {TABLES_DIR}")
+    print(f"DB 中 source_documents: {len(known)} 行")
     print(f"sidecar 总数: {len(list(TABLES_DIR.glob('*.json')))}, 孤儿: {len(orphans)}（旧 sha256 键: {len(legacy)}）")
     for p in orphans:
         print(("DEL " if args.delete else "orphan ") + p.name)
-    if args.delete:
-        for p in orphans:
-            p.unlink(missing_ok=True)
-        print(f"已删除 {len(orphans)} 个孤儿 sidecar")
+    if not args.delete or not orphans:
+        return 0
+    if not known and not args.allow_empty_db:
+        print("拒绝删除：DB 中 source_documents 为空集，全部 sidecar 都会被判孤儿——"
+              "多半是指错了库（--db / FORMUNEX_DB_URL）。确属空库清理请加 --allow-empty-db。")
+        return 2
+    if not args.yes:
+        confirm = input(f"DELETE {len(orphans)} orphan sidecars from {TABLES_DIR}? type YES: ")
+        if confirm.strip() != "YES":
+            print("aborted.")
+            return 1
+    for p in orphans:
+        p.unlink(missing_ok=True)
+    print(f"已删除 {len(orphans)} 个孤儿 sidecar")
     return 0
 
 
