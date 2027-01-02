@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { useUi } from "@/app/store";
+import { safeMediaUrl, safeUrl as safeLinkUrl } from "./safeUrl";
 import "./markdown.css";
 
 /**
@@ -83,7 +84,10 @@ export type MarkdownProps = {
   remarkPlugins?: Exclude<ComponentProps<typeof ReactMarkdown>["remarkPlugins"], null | undefined>;
 };
 
-export const safeUrl = (url: string) => (/^(https?:|mailto:|#|\/)/i.test(url) ? url : "#");
+/** react-markdown urlTransform: hrefs through the link whitelist, srcs through the media one
+ * (shared/safeUrl, F10-01); anything else is neutralised before it reaches the DOM. */
+export const safeUrl = (url: string, key?: string) =>
+  key === "src" ? (safeMediaUrl(url) ?? "") : (safeLinkUrl(url) ?? "#");
 
 function MarkdownImpl({ content, components, mermaid = false, rehypePlugins = [], remarkPlugins = [] }: MarkdownProps) {
   const base: Components = {
@@ -94,8 +98,15 @@ function MarkdownImpl({ content, components, mermaid = false, rehypePlugins = []
       return <code className={className} {...props}>{children}</code>;
     },
     a({ href, children }) {
-      const external = /^https?:/i.test(href || "");
-      return <a href={href} target={external ? "_blank" : undefined} rel={external ? "noreferrer noopener" : undefined}>{children}</a>;
+      const safe = safeLinkUrl(href);
+      if (!safe) return <span>{children}</span>;
+      const external = /^https?:/i.test(safe);
+      return <a href={safe} target={external ? "_blank" : undefined} rel={external ? "noreferrer noopener" : undefined}>{children}</a>;
+    },
+    img({ src, alt }) {
+      const safe = safeMediaUrl(typeof src === "string" ? src : null);
+      if (!safe) return alt ? <span>{alt}</span> : null;
+      return <img src={safe} alt={alt || ""} referrerPolicy="no-referrer" style={{ maxWidth: "100%" }} />;
     },
   };
   return (
