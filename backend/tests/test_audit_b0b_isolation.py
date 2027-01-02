@@ -423,3 +423,195 @@ def test_wiki_doe_constraints_project_scope(db_factory, monkeypatch):
     assert bound_maxes() == {150}
     assert {f["text"] for f in wiki_forbidden(project_id="p-b")} == set()
     assert wiki_forbidden(project_id="p-a")
+
+
+# ── KB26-05: KG graph query project dimension ───────────────────────────
+
+
+def _seed_kg(db_factory):
+    from app.db.entity_store import get_entity_store
+
+    _seed_source(db_factory, "src-a", "p-a")
+    _seed_source(db_factory, "src-b", "p-b")
+    _seed_source(db_factory, "src-g", None)
+    _seed_source(db_factory, "src-arch", "p-a", archived=True)
+    store = get_entity_store()
+    with store._session_factory() as session:
+        for eid, name in (
+            ("chem:a", "Chromate"),
+            ("chem:b", "Zinc phosphate"),
+            ("chem:c", "Silane"),
+            ("chem:d", "Epoxy"),
+        ):
+            store.upsert_entity(
+                session,
+                id=eid,
+                kind="chemical",
+                canonical_name=name,
+                composition_status="resolved",
+            )
+        # b substitutes a: evidenced by p-a doc + global doc (merged refs)
+        store.merge_semantic_link(
+            session,
+            src_entity_id="chem:b",
+            dst_entity_id="chem:a",
+            link_type="substitutes",
+            confidence=0.9,
+            evidence_ref={
+                "source_id": "src-a",
+                "chunk_id": "c1",
+                "sentence": "p-a secret sentence",
+                "confidence": 0.9,
+            },
+        )
+        store.merge_semantic_link(
+            session,
+            src_entity_id="chem:b",
+            dst_entity_id="chem:a",
+            link_type="substitutes",
+            confidence=0.8,
+            evidence_ref={
+                "source_id": "src-g",
+                "chunk_id": "c2",
+                "sentence": "global sentence",
+                "confidence": 0.8,
+            },
+        )
+        # c substitutes a: only p-b evidence
+        store.merge_semantic_link(
+            session,
+            src_entity_id="chem:c",
+            dst_entity_id="chem:a",
+            link_type="substitutes",
+            confidence=0.85,
+            evidence_ref={
+                "source_id": "src-b",
+                "chunk_id": "c3",
+                "sentence": "p-b secret sentence",
+                "confidence": 0.85,
+            },
+        )
+        # d synergizes a: only archived p-a evidence
+        store.merge_semantic_link(
+            session,
+            src_entity_id="chem:d",
+            dst_entity_id="chem:a",
+            link_type="synergizes",
+            confidence=0.7,
+            evidence_ref={
+                "source_id": "src-arch",
+                "chunk_id": "c4",
+                "sentence": "archived sentence",
+                "confidence": 0.7,
+            },
+        )
+        session.commit()
+    return store
+
+
+def test_kg_relations_project_scope_and_sentence_pruning(db_factory):
+    from app.services.kg.graph_query import get_entity_relations
+
+    _seed_kg(db_factory)
+
+    def view(**kw):
+        rels = get_entity_relations("chem:a", limit=50, **kw)
+        return {
+            (r.source_entity_id, r.target_entity_id): {
+                e.sentence for e in r.evidence
+            }
+            for r in rels
+        }
+
+    # p-b: b->a visible via global ref only, p-a sentence pruned;
+    # c->a visible (own), archived d->a invisible.
+    assert view(project_id="p-b") == {
+        ("chem:b", "chem:a"): {"global sentence"},
+        ("chem:c", "chem:a"): {"p-b secret sentence"},
+    }
+    # p-a: own + global sentences, c->a (p-b only) invisible.
+    assert view(project_id="p-a") == {
+        ("chem:b", "chem:a"): {"p-a secret sentence", "global sentence"},
+    }
+    # Unscoped: global only.
+    assert view() == {("chem:b", "chem:a"): {"global sentence"}}
+
+
+def test_kg_discover_and_path_and_resolver_scope(db_factory):
+    from app.db.entity_store import get_entity_store
+    from app.services.kg.graph_query import discover_substitutes, find_path
+
+    store = _seed_kg(db_factory)
+
+    subs_b = discover_substitutes("chem:a", limit=10, project_id="p-b")
+    assert {c.entity_id for c in subs_b.substitutes} == {"chem:b", "chem:c"}
+    subs_a = discover_substitutes("chem:a", limit=10, project_id="p-a")
+    assert {c.entity_id for c in subs_a.substitutes} == {"chem:b"}
+    # Path c->a exists only in p-b scope.
+    assert find_path("chem:c", "chem:a", project_id="p-b").found
+    assert not find_path("chem:c", "chem:a", project_id="p-a").found
+    assert not find_path("chem:c", "chem:a").found
+    # Resolver one-hop expansion follows the same scope.
+    assert store.linked_dst_ids("chem:c", project_id="p-b") == ["chem:a"]
+    assert store.linked_dst_ids("chem:c", project_id="p-a") == []
+    assert store.linked_dst_ids("chem:b") == ["chem:a"]
+
+
+def test_kg_material_graph_project_scan_not_truncated_by_global_rank(
+    db_factory, monkeypatch
+):
+    """Project links ranked below the global confidence cut must still
+    be found (paged scan), and scanned_links reports the real scan."""
+    monkeypatch.setenv("FORMUNEX_KG_ENABLED", "true")
+    get_settings.cache_clear()
+    from app.db.entity_store import get_entity_store
+    from app.services.kg.material_graph import build_material_graph
+
+    _seed_source(db_factory, "src-a", "p-a")
+    _seed_source(db_factory, "src-g", None)
+    store = get_entity_store()
+    with store._session_factory() as session:
+        for i in range(6):
+            store.upsert_entity(
+                session,
+                id=f"chem:g{i}",
+                kind="chemical",
+                canonical_name=f"G{i}",
+                composition_status="resolved",
+            )
+        store.upsert_entity(
+            session,
+            id="chem:pa",
+            kind="chemical",
+            canonical_name="PA",
+            composition_status="resolved",
+        )
+        # Five high-confidence global links fill the first scan page.
+        for i in range(5):
+            store.merge_semantic_link(
+                session,
+                src_entity_id=f"chem:g{i}",
+                dst_entity_id=f"chem:g{i + 1}",
+                link_type="substitutes",
+                confidence=0.99 - i * 0.01,
+                evidence_ref={"source_id": "src-g", "sentence": "g"},
+            )
+        # The project's only link ranks last.
+        store.merge_semantic_link(
+            session,
+            src_entity_id="chem:pa",
+            dst_entity_id="chem:g0",
+            link_type="substitutes",
+            confidence=0.1,
+            evidence_ref={"source_id": "src-a", "sentence": "a"},
+        )
+        session.commit()
+
+    graph = build_material_graph(
+        relation_types=["substitutes"], limit=50, scan_links=5, project_id="p-a"
+    )
+    assert {(e["source"], e["target"]) for e in graph["edges"]} == {
+        ("chem:pa", "chem:g0")
+    }
+    assert graph["meta"]["scanned_links"] == 6
+    assert graph["meta"]["visible_links"] == 1

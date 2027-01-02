@@ -55,9 +55,19 @@ def _display_name(ent) -> str:
 def _project_source_ids(project_id: str) -> set[str]:
     from ...db.database import default_session_factory
     from ...db.models import SourceDocument
+    from sqlalchemy import or_
 
     with default_session_factory()() as session:
-        return {sid for (sid,) in session.query(SourceDocument.id).filter(SourceDocument.project_id == project_id)}
+        return {
+            sid
+            for (sid,) in session.query(SourceDocument.id).filter(
+                SourceDocument.project_id == project_id,
+                or_(
+                    SourceDocument.archived.is_(False),
+                    SourceDocument.archived.is_(None),
+                ),
+            )
+        }
 
 
 def build_material_graph(
@@ -78,11 +88,48 @@ def build_material_graph(
     t0 = time.perf_counter()
     types = expand_relation_type_filters(relation_types)
     store = get_entity_store()
-    links = store.list_semantic_links(link_types=types, limit=scan_links, valid_only=True)
-    if project_id:
-        project_sources = _project_source_ids(project_id)
-        links = [lk for lk in links
-                 if any((r or {}).get("source_id") in project_sources for r in (lk.evidence_refs or []))]
+    # KB26-05: previously the top-``scan_links`` by confidence were taken
+    # first and project-filtered after, so a project's links ranked below
+    # the cut vanished entirely and ``scanned_links`` reported the
+    # post-filter count. Now scan in pages until ``scan_links`` visible
+    # links are collected or the table is exhausted (hard cap 5 pages of
+    # scanning, reported honestly via scanned_links/scan_truncated).
+    project_sources = _project_source_ids(project_id) if project_id else None
+    links: list = []
+    scanned = 0
+    scan_truncated = False
+    offset = 0
+    page = max(1, scan_links)
+    while len(links) < scan_links:
+        batch = store.list_semantic_links(
+            link_types=types, limit=page, valid_only=True, offset=offset
+        )
+        if not batch:
+            break
+        raw_len = len(batch)
+        scanned += raw_len
+        offset += raw_len
+        if project_sources is not None:
+            batch = [
+                lk
+                for lk in batch
+                if any(
+                    (r or {}).get("source_id") in project_sources
+                    for r in (lk.evidence_refs or [])
+                )
+            ]
+        else:
+            # Unscoped graph: global-evidence links only (KB26-05) —
+            # edge existence derived solely from a project's documents
+            # must not leak into the global canvas.
+            batch = store.filter_visible_links(batch)
+        links.extend(batch)
+        if raw_len < page:
+            break  # table exhausted
+        if offset >= page * 5:
+            scan_truncated = len(links) < scan_links
+            break
+    links = links[:scan_links]
 
     out_degree: dict[str, int] = {}
     in_degree: dict[str, int] = {}
@@ -154,7 +201,9 @@ def build_material_graph(
             "truncated": truncated,
             "elapsed_ms": elapsed_ms,
             "relation_types": types,
-            "scanned_links": len(links),
+            "scanned_links": scanned,
+            "visible_links": len(links),
+            "scan_truncated": scan_truncated,
             "project_id": project_id,
             "backend": "sqlite",
         },
