@@ -396,7 +396,42 @@ def _submit_eager_background(
         try:
             # apply(..., task_id=...) sets self.request.id so progress/publish
             # paths that key off the Celery request id keep working.
-            task.apply(args=(payload,), task_id=task_id)
+            # Audit W-P1-1: with task_eager_propagates=True, Celery's eager
+            # retry re-executes once inside apply(), then the next Retry
+            # propagates out (the nested sig.apply() inherits propagation)
+            # and the remaining retries never run — the task stays pending
+            # forever instead of reaching its failed terminal state. Drive
+            # the retry signatures ourselves until exhaustion, as a worker
+            # would; bounded by max_retries so an unbounded-retry task
+            # cannot spin the pool thread forever. The exhausted attempt's
+            # original exception propagates and is logged below; its failed
+            # terminal snapshot is already written by the task framework.
+            from celery.exceptions import Retry
+
+            max_retries = getattr(task, "max_retries", None)
+            budget = (max_retries + 2) if max_retries is not None else 5
+            call = lambda: task.apply(args=(payload,), task_id=task_id, throw=False)  # noqa: E731
+            result = None
+            for _ in range(budget):
+                try:
+                    result = call()
+                    break
+                except Retry as exc:
+                    if exc.sig is None:
+                        raise
+                    sig = exc.sig
+                    call = lambda sig=sig: sig.apply(throw=False)  # noqa: E731
+            else:
+                logger.error(
+                    "eager background task retry budget exhausted kind=%s id=%s",
+                    kind, task_id,
+                )
+                return
+            if result is not None and result.state == "FAILURE":
+                logger.error(
+                    "eager background task failed kind=%s id=%s: %r",
+                    kind, task_id, result.result,
+                )
         except Exception:
             logger.exception("eager background task failed kind=%s id=%s", kind, task_id)
 

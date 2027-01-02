@@ -12,7 +12,7 @@ from pathlib import Path
 import threading
 import uuid
 
-from ._common import _OutboxTask, _persist_terminal, logger, task_manager
+from ._common import _OutboxTask, _ensure_terminal, _persist_terminal, logger, task_manager
 
 
 
@@ -136,7 +136,22 @@ def run_kb_ingest_task(self, payload: dict) -> dict:
 def run_toc_summaries_task(self, payload: dict) -> dict:
     from ...services.pageindex.summaries import generate_summaries
 
-    return generate_summaries(payload["source_id"])
+    task_id = self.request.id
+    try:
+        result = generate_summaries(payload["source_id"])
+    except (ConnectionError, TimeoutError, OSError):
+        # Autoretry territory: no terminal write while a retry is pending;
+        # once retries are exhausted the original exception reaches the
+        # _OutboxTask.__call__ fallback, which writes failed (W-P1-1).
+        raise
+    except Exception as exc:
+        _ensure_terminal(
+            task_id, "toc_summaries", {"error": str(exc)},
+            failed=True, message=str(exc),
+        )
+        raise
+    _ensure_terminal(task_id, "toc_summaries", result, message="ToC 摘要完成")
+    return result
 
 
 
@@ -156,11 +171,23 @@ def run_pubchem_enrich_task(self, payload: dict) -> dict:
         enrich_substance_by_id,
     )
 
+    task_id = self.request.id
     try:
-        return enrich_substance_by_id(payload["substance_id"])
+        result = enrich_substance_by_id(payload["substance_id"])
     except PubChemUnavailable as exc:
         # Re-raise as ConnectionError so Celery's autoretry picks it up.
+        # No terminal write while a retry is pending; exhausted retries
+        # reach the _OutboxTask.__call__ fallback as failed (W-P1-1).
         raise ConnectionError(str(exc)) from exc
+    except Exception as exc:
+        # Includes PubChemNotFound: a definitive answer, terminal failed.
+        _ensure_terminal(
+            task_id, "pubchem_enrich", {"error": str(exc)},
+            failed=True, message=str(exc),
+        )
+        raise
+    _ensure_terminal(task_id, "pubchem_enrich", result, message="PubChem 补充完成")
+    return result
 
 
 
@@ -518,14 +545,24 @@ def run_kg_relations_rebuild(self, payload: dict) -> dict:
             limit=int(limit) if limit is not None else None,
             force=force,
         )
-        return {
+        outcome = {
             "task_id": task_id,
             "source_id": source_id,
             **result,
         }
+        _ensure_terminal(task_id, "kg_relations_rebuild", outcome, message="KG 关系重建完成")
+        return outcome
     except Exception as exc:
         logger.exception("kg relations rebuild failed")
-        return {"task_id": task_id, "error": str(exc)}
+        # W-P1-1: write the failed terminal and raise, so the snapshot,
+        # the Celery state and the outbox row all agree it failed (it used
+        # to return {"error": ...} as a success and stay pending forever).
+        _ensure_terminal(
+            task_id, "kg_relations_rebuild",
+            {"task_id": task_id, "error": str(exc)},
+            failed=True, message=str(exc),
+        )
+        raise
 
 
 

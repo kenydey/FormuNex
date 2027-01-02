@@ -10,7 +10,7 @@ from ..task_progress import persist_result
 from ..task_progress import publish_progress
 import uuid
 
-from ._common import _OutboxTask, _persist_terminal, logger, task_manager
+from ._common import _OutboxTask, _ensure_terminal, _persist_terminal, logger, task_manager
 
 
 
@@ -109,12 +109,30 @@ def _wiki_compile_impl(task_id: str, payload: dict) -> dict:
     from ...services.wiki.compile import compile_source
 
     source_id = str(payload.get("source_id") or "").strip()
-    result = compile_source(source_id)
-    return {"task_id": task_id, **result}
+    try:
+        result = compile_source(source_id)
+    except Exception as exc:
+        # W-P1-1: the eager path calls this impl directly, bypassing the
+        # Celery __call__ fallback, so the terminal write lives here.
+        _ensure_terminal(
+            task_id, "wiki_compile", {"error": str(exc)},
+            failed=True, message=str(exc),
+        )
+        raise
+    outcome = {"task_id": task_id, **result}
+    # compile_source never raises: failure arrives as ok=False + reason.
+    failed = result.get("ok") is False
+    _ensure_terminal(
+        task_id, "wiki_compile", outcome, failed=failed,
+        message=str(result.get("error") or result.get("reason") or "") if failed else "Wiki 编译完成",
+    )
+    return outcome
 
 
 
-@celery_app.task(bind=True, name="formunex.wiki_compile")
+# No outbox row (fire-and-forget after KB index), but the _OutboxTask base
+# still provides the terminal-state fallback (W-P1-1).
+@celery_app.task(bind=True, base=_OutboxTask, name="formunex.wiki_compile")
 def run_wiki_compile_task(self, payload: dict) -> dict:
     return _wiki_compile_impl(self.request.id, payload)
 
