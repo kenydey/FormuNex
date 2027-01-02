@@ -2,6 +2,7 @@ import { Empty, Spin } from "antd";
 import { useEffect, useState } from "react";
 import { fetchBlobUrl } from "@/api/client";
 import { ErrorAlert } from "./feedback";
+import { safeMediaUrl } from "./safeUrl";
 
 /** Browser PDF viewer on a protected file (the token stays in the fetch, not in the URL). */
 export function PdfPreview({ path, page, height = 720 }: { path?: string | null; page?: number; height?: number }) {
@@ -22,6 +23,7 @@ export function PdfPreview({ path, page, height = 720 }: { path?: string | null;
   }, [path]);
   if (!path) return <Empty />;
   if (error) return <ErrorAlert error={error} />;
-  if (!url) return <Spin />;
-  return <iframe title="pdf" src={page ? `${url}#page=${page}` : url} style={{ width: "100%", height, border: 0 }} />;
+  const safe = safeMediaUrl(url);
+  if (!safe) return <Spin />;
+  return <iframe title="pdf" src={page ? `${safe}#page=${page}` : safe} style={{ width: "100%", height, border: 0 }} />;
 }

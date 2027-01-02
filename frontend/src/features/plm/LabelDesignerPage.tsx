@@ -9,6 +9,7 @@ import { authFetch } from "@/api/auth";
 import { call } from "@/api/client";
 import { useSession } from "@/app/session";
 import { errorText } from "@/shared/feedback";
+import { safeMediaUrl } from "@/shared/safeUrl";
 import { ELEMENT_NAMES, SIZES, clamp, defaultLayout, missingRequired, type ElementType, type LabelElement, type Layout } from "./labelLayout";
 
 const PX = 4; // screen pixels per millimetre
@@ -153,8 +154,8 @@ export default function LabelDesignerPage() {
           <div style={{ marginTop: 8 }}>{missing.length === 0 && <Tag color="green">{t("label.complete", "GB 15258 要素齐全")}</Tag>}</div>
         </ProCard>
       </ProCard>
-      {previewUrl && <ProCard bordered style={{ marginTop: 16 }} title={t("label.preview", "PDF 预览")}>
-        <iframe title="label" src={previewUrl} style={{ width: "100%", height: 640, border: 0 }} />
+      {safeMediaUrl(previewUrl) && <ProCard bordered style={{ marginTop: 16 }} title={t("label.preview", "PDF 预览")}>
+        <iframe title="label" src={safeMediaUrl(previewUrl)!} style={{ width: "100%", height: 640, border: 0 }} />
       </ProCard>}
       <Modal open={saveOpen} title={t("label.save", "保存版式")} onCancel={() => setSaveOpen(false)} confirmLoading={save.isPending}
         onOk={async () => save.mutate(await form.validateFields())}>

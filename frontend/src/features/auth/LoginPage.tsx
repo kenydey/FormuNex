@@ -5,6 +5,7 @@ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useSession } from "@/app/session";
 import { errorText } from "@/shared/feedback";
+import { safeInternalPath } from "@/shared/safeUrl";
 import { useDesktop } from "@/desktop/runtime";
 
 export default function LoginPage() {
@@ -15,7 +16,7 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const state = location.state as { from?: string; username?: string } | null;
-  const target = state?.from || "/dashboard";
+  const target = safeInternalPath(state?.from) ?? "/dashboard";
   const desktopInfo = useDesktop((s) => s.info);
   if (me) return <Navigate to={target} replace />;
 

@@ -58,7 +58,7 @@ export default function CompaniesPage() {
     { title: t("admin.emergency", "24h 应急电话"), dataIndex: "emergency_phone" },
     { title: t("admin.credit_code", "统一社会信用代码"), dataIndex: "unified_credit_code" },
     { title: "Logo", dataIndex: "has_logo", render: (_d, r) => r.has_logo
-      ? <img src={`/api/plm/companies/${r.id}/logo`} alt="logo" style={{ height: 28, maxWidth: 120, objectFit: "contain" }} /> : "—" },
+      ? <img src={`/api/plm/companies/${encodeURIComponent(r.id)}/logo`} alt="logo" style={{ height: 28, maxWidth: 120, objectFit: "contain" }} /> : "—" },
     { title: t("common.status", "状态"), dataIndex: "is_default", render: (_d, r) => r.is_default ? <Tag color="green">{t("common.default", "默认")}</Tag> : "—" },
     { title: t("admin.regulations", "适用法规"), dataIndex: "applicable_regulations", render: (_d, r) => (r.applicable_regulations ?? []).length
       ? <span>{(r.applicable_regulations ?? []).map((code) => <Tag key={code}>{regName(code)}</Tag>)}</span> : "—" },

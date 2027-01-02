@@ -12,7 +12,7 @@ export function GhsPictogram({ code, size = 40 }: { code: string; size?: number 
   const name = PICTO_NAMES[code]?.[i18n.language === "en-US" ? 1 : 0] ?? code;
   return (
     <Tooltip title={`${code} ${name}`}>
-      <img src={`/ghs/${code}.svg`} alt={`${code} ${name}`} width={size} height={size} style={{ display: "inline-block" }} />
+      <img src={`/ghs/${encodeURIComponent(code)}.svg`} alt={`${code} ${name}`} width={size} height={size} style={{ display: "inline-block" }} />
     </Tooltip>
   );
 }

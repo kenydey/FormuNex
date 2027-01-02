@@ -7,6 +7,7 @@ import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { errorText } from "@/shared/feedback";
+import { safeInternalPath } from "@/shared/safeUrl";
 import { usePendingMcp, usePendingPlans, useApprovalUi } from "./Approvals";
 import { ThinkingTimeline } from "./ThinkingTimeline";
 import { acceptedTaskId, progressPct, taskIdFrom503Error } from "./logic";
@@ -70,7 +71,7 @@ function TaskRow({ task }: { task: TrackedTask }) {
     ].filter(Boolean)}>
       <div style={{ width: "100%", minWidth: 0 }}>
         <Space size={6} wrap>
-          {task.link ? <Link to={task.link}>{title}</Link> : <Typography.Text strong>{title}</Typography.Text>}
+          {safeInternalPath(task.link) ? <Link to={safeInternalPath(task.link)!}>{title}</Link> : <Typography.Text strong>{title}</Typography.Text>}
           <Tag color={color}>{stateLabel}</Tag>
           {task.startedAt > 0 && <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {dayjs(task.startedAt).format(dayjs(task.startedAt).isSame(dayjs(), "day") ? "HH:mm:ss" : "MM-DD HH:mm")}
