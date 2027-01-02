@@ -414,8 +414,25 @@ def archive_source(source_id: str, body: KBSourceArchiveRequest) -> KBSourceArch
     store = get_source_store()
     if store.get(source_id) is None:
         raise HTTPException(status_code=404, detail="source not found")
+    doc = store.get(source_id)
     if not store.set_archived(source_id, body.archived):
         raise HTTPException(status_code=500, detail="归档失败")
+    if body.archived:
+        # KB26-02: 归档同步清 ColBERT registry（恢复归档不自动回填，
+        # 须重新入库才再进 registry——与 chunk 检索排除归档同口径）。
+        try:
+            from ..services import colbert_store
+
+            colbert_store.remove_for_source(
+                source_id,
+                identifiers=[
+                    str(getattr(doc, "origin_url", "") or ""),
+                    str(getattr(doc, "filename", "") or ""),
+                ],
+                project_id=getattr(doc, "project_id", None),
+            )
+        except Exception:  # noqa: BLE001 — archive already landed
+            pass
     return KBSourceArchiveResponse(
         ok=True, source_id=source_id, archived=bool(body.archived)
     )

@@ -102,3 +102,175 @@ def test_structure_augment_respects_project_scope(db_factory, monkeypatch):
     }
     assert texts(project_id="p-a", include_global=False) == {"chunk-a"}
     assert texts(project_id="p-b", include_global=False) == {"chunk-b-secret"}
+
+
+# ── KB26-02: ColBERT registry project dimension + source cleanup ────────
+
+
+@pytest.fixture()
+def colbert_settings(tmp_path):
+    from app.config import Settings
+
+    return Settings(colbert_index_dir=str(tmp_path / "idx"))
+
+
+def _ev(identifier, title, snippet, source="local"):
+    from app.domain.schemas import Evidence
+
+    return Evidence(
+        source=source,
+        identifier=identifier,
+        title=title,
+        snippet=snippet,
+        relevance=0.5,
+    )
+
+
+def test_colbert_search_project_scope(colbert_settings):
+    from app.services import colbert_store
+
+    colbert_store.index_evidence(
+        [_ev("a.pdf", "A doc", "zinc phosphate primer alpha secret")],
+        settings=colbert_settings,
+        project_id="p-a",
+        source_id="s-a",
+    )
+    colbert_store.index_evidence(
+        [_ev("seed:1", "Seed", "zinc phosphate primer global knowledge", "seed")],
+        settings=colbert_settings,
+    )
+
+    def titles(**kw):
+        hits = colbert_store.search(
+            "zinc phosphate primer", k=10, settings=colbert_settings, **kw
+        )
+        return {h.evidence.title for h in hits}
+
+    assert titles(project_id="p-a") == {"A doc", "Seed"}
+    assert titles(project_id="p-a", include_global=False) == {"A doc"}
+    assert titles(project_id="p-b") == {"Seed"}
+    # Unscoped search sees global corpus only, never project snippets.
+    assert titles() == {"Seed"}
+
+
+def test_colbert_remove_for_source_and_restamp(colbert_settings):
+    from app.services import colbert_store
+
+    colbert_store.index_evidence(
+        [_ev("a.pdf", "A doc", "epoxy crosslinker alpha")],
+        settings=colbert_settings,
+        project_id="p-a",
+        source_id="s-a",
+    )
+    # Same identifier/content under another project is a separate entry,
+    # not an overwrite of p-a's scope.
+    colbert_store.index_evidence(
+        [_ev("a.pdf", "A doc", "epoxy crosslinker alpha")],
+        settings=colbert_settings,
+        project_id="p-b",
+        source_id="s-b",
+    )
+    assert colbert_store.remove_for_source(
+        "s-a", settings=colbert_settings
+    ) == 1
+    hits_b = colbert_store.search(
+        "epoxy crosslinker", k=10, settings=colbert_settings, project_id="p-b"
+    )
+    assert {h.evidence.title for h in hits_b} == {"A doc"}
+    hits_a = colbert_store.search(
+        "epoxy crosslinker", k=10, settings=colbert_settings, project_id="p-a"
+    )
+    assert hits_a == []
+
+    assert colbert_store.restamp_source_project(
+        "s-b", "p-c", settings=colbert_settings
+    ) == 1
+    assert colbert_store.search(
+        "epoxy crosslinker", k=10, settings=colbert_settings, project_id="p-b"
+    ) == []
+    assert colbert_store.search(
+        "epoxy crosslinker", k=10, settings=colbert_settings, project_id="p-c"
+    )
+
+
+def test_colbert_legacy_registry_local_entries_quarantined(colbert_settings):
+    import json
+
+    from app.services import colbert_store
+
+    path = colbert_store._evidence_registry_path(
+        colbert_settings, colbert_settings.colbert_collection
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy = {
+        "old-upload": _ev(
+            "old.pdf", "Old upload", "chromate conversion coating legacy"
+        ).model_dump(),
+        "old-paper": _ev(
+            "10.1/x",
+            "Old paper",
+            "chromate conversion coating published",
+            "literature",
+        ).model_dump(),
+    }
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    hits = colbert_store.search(
+        "chromate conversion coating", k=10, settings=colbert_settings
+    )
+    assert {h.evidence.title for h in hits} == {"Old paper"}
+    hits_a = colbert_store.search(
+        "chromate conversion coating",
+        k=10,
+        settings=colbert_settings,
+        project_id="p-a",
+    )
+    assert {h.evidence.title for h in hits_a} == {"Old paper"}
+
+
+def test_colbert_true_branch_drops_unknown_and_cross_project(
+    colbert_settings, monkeypatch
+):
+    """ragatouille branch: hits not in the scoped registry are dropped
+    (deleted docs must not resurrect from index content), and
+    source_types filtering applies there too."""
+    from app.services import colbert_store
+
+    colbert_store.index_evidence(
+        [_ev("a.pdf", "A doc", "silane coupling agent alpha")],
+        settings=colbert_settings,
+        project_id="p-a",
+        source_id="s-a",
+    )
+    colbert_store.index_evidence(
+        [_ev("paper1", "Paper", "silane coupling agent published", "literature")],
+        settings=colbert_settings,
+    )
+
+    class _FakeModel:
+        def search(self, query, k, index_name):
+            return [
+                {"document_id": "a.pdf", "content": "silane alpha", "score": 0.9},
+                {"document_id": "paper1", "content": "silane paper", "score": 0.8},
+                {"document_id": "deleted-doc", "content": "silane ghost", "score": 0.99},
+            ]
+
+    monkeypatch.setattr(
+        colbert_store, "active_backend", lambda settings=None: "colbert"
+    )
+    monkeypatch.setattr(
+        colbert_store, "_get_ragatouille_model", lambda settings: _FakeModel()
+    )
+
+    hits_b = colbert_store.search(
+        "silane", k=10, settings=colbert_settings, project_id="p-b"
+    )
+    assert {h.doc_id for h in hits_b} == {"paper1"}
+    hits_a = colbert_store.search(
+        "silane",
+        k=10,
+        settings=colbert_settings,
+        project_id="p-a",
+        source_types=["local"],
+    )
+    assert {h.doc_id for h in hits_a} == {"a.pdf"}

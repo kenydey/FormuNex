@@ -123,7 +123,7 @@ def _stub_search(monkeypatch, per_query: dict[str, list[Evidence]] | None = None
         def __init__(self, ev):
             self.evidence = ev
 
-    def search(query, settings=None, k=None):
+    def search(query, settings=None, k=None, **_kw):  # KB26-02 project scope kw
         seen.append(query)
         if per_query is not None:
             for key, evs in per_query.items():
@@ -232,7 +232,7 @@ def test_merged_pool_is_not_reranked_back_down(monkeypatch):
 
     monkeypatch.setattr(
         rg.colbert_store, "search",
-        lambda q, settings=None, k=None: [_Hit(_ev(f"{q}-{i}")) for i in range(4)],
+        lambda q, settings=None, k=None, **_kw: [_Hit(_ev(f"{q}-{i}")) for i in range(4)],
     )
     monkeypatch.setattr(rg.colbert_store, "bootstrap_seed_corpus", lambda s: None)
     monkeypatch.setattr(rg.colbert_store, "index_evidence", lambda *a, **k: 0)

@@ -188,14 +188,21 @@ class DeepResearchEngine:
         evidence: list[Evidence],
         domain: str | None = None,
         k: int = 6,
+        project_id: str | None = None,
     ) -> tuple[str, list[Evidence]]:
         """RAG：ColBERT search + LLM rerank → grounded synthesis."""
         from .. import colbert_store
 
-        evidence = list(evidence) + self.pageindex_evidence(retrieval_query)
+        evidence = list(evidence) + self.pageindex_evidence(
+            retrieval_query, project_id=project_id
+        )
         if evidence:
-            colbert_store.index_evidence(evidence)
-        hits = colbert_store.search(retrieval_query, k=min(k * 2, max(k, len(evidence) or k)))
+            colbert_store.index_evidence(evidence, project_id=project_id)
+        hits = colbert_store.search(
+            retrieval_query,
+            k=min(k * 2, max(k, len(evidence) or k)),
+            project_id=project_id,
+        )
         ranked = [h.evidence for h in hits] or evidence
         ranked = rag.llm_rerank(topic, ranked, k=k)
         answer, citations = llm.answer_question(topic, ranked, domain)

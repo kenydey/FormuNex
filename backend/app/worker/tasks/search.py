@@ -91,7 +91,9 @@ def run_search_task(self, payload: dict) -> dict:
         # registry is keyed by doc id, so re-indexing is idempotent.
         from ...services import colbert_store
 
-        colbert_store.index_evidence(final)
+        colbert_store.index_evidence(
+            final, project_id=(req.project_id if req else None)
+        )
 
         # Background KB build: enqueue is non-blocking, so the search stream
         # terminates immediately below and the frontend keeps its results.

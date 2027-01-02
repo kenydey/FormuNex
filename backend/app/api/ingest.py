@@ -58,17 +58,21 @@ class SourceDocumentResponse(BaseModel):
 
 class IngestUrlRequest(BaseModel):
     url: str = Field(min_length=8)
+    # KB26-02: optional project scope, same semantics as file ingest.
+    project_id: str | None = None
 
 
 class IngestTextRequest(BaseModel):
     text: str = Field(min_length=1)
     title: str = ""
+    project_id: str | None = None
 
 
 class IngestTaskRequest(BaseModel):
     """统一摄取入口: 按 identifier 拉全文入库(2026-09-05 P1)."""
     doc_type: str = Field(pattern="^(patent|paper|web)$")
     identifier: str = Field(min_length=3)
+    project_id: str | None = None
 
 
 async def _read_upload_capped(file: UploadFile, filename: str) -> bytes:
@@ -307,7 +311,7 @@ def ingest_from_url(req: IngestUrlRequest, request: Request):
     if not is_safe_url(url):
         raise HTTPException(status_code=400, detail="URL must be a public http(s) address")
     owner = request_owner(request)
-    payload = {"url": url}
+    payload = {"url": url, "project_id": _scope(req.project_id)}
     return submit(run_url_ingest_task, payload, "url_ingest",
                   outbox_id=enqueue_outbox("url_ingest", payload, owner_id=owner), owner_id=owner)
 
@@ -315,12 +319,24 @@ def ingest_from_url(req: IngestUrlRequest, request: Request):
 @router.post("/ingest/text", response_model=IngestResponse)
 def ingest_from_text(req: IngestTextRequest):
     title = req.title or "Pasted text"
+    project_id = _scope(req.project_id)
     outcome = ingest_text(req.text, title)
+    if project_id and outcome.source_id:
+        try:
+            get_source_store().update_fields(
+                outcome.source_id, project_id=project_id
+            )
+        except Exception as exc:  # noqa: BLE001 — scope stamp is best-effort
+            logger.warning("ingest text project scope skipped: %s", exc)
     # P0-1: "skipped" 现仅表示无真实文本/占位（有文本但 guide 未跑为
     # "no_guide"），故按 status 门禁即可正确索引真实文档。
     # v19-fix: 与 URL 路径（213行）对齐，用 != "skipped"（v18-16 漏改）。
     if outcome.extraction_status != "skipped":
-        colbert_store.index_evidence(outcome.evidence)
+        colbert_store.index_evidence(
+            outcome.evidence,
+            project_id=project_id,
+            source_id=outcome.source_id,
+        )
     return _to_ingest_response(title, outcome)
 
 
@@ -342,7 +358,8 @@ def ingest_from_task(req: IngestTaskRequest, request: Request):
     identifier = req.identifier.strip()
     if doc_type == "web" and not identifier.lower().startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="web 类型 identifier 必须是 http(s) URL")
-    payload = {"doc_type": doc_type, "identifier": identifier}
+    payload = {"doc_type": doc_type, "identifier": identifier,
+               "project_id": _scope(req.project_id)}
     owner = request_owner(request)
     return submit(run_task_ingest_task, payload, "task_ingest",
                   outbox_id=enqueue_outbox("task_ingest", payload, owner_id=owner), owner_id=owner)
